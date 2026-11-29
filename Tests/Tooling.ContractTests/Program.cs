@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Cehpalon.Engine.Composition;
 using Cehpalon.Engine.Tooling;
 
 var checks = new List<object>();
@@ -1040,14 +1041,86 @@ Check("oversize-config-rejected-without-content-disclosure", () =>
     SameSnapshot(before, parent);
 });
 
-Check("invalid-utf8-config-is-rejected-without-modification", () =>
+const string configByteFixturePath = "config-byte-path-fixture.json";
+const string configByteFixtureValue = "config-byte-data-fixture";
+const string configByteFixtureJson = $$"""
+    {
+      "Unrelated": "{{configByteFixtureValue}}é",
+      "Cehpalon": {
+        "SchemaVersion": 1, "Architecture": "Modular", "Topology": "SingleProcess", "Pattern": "RequestReply",
+        "Modules": { "app": { "Enabled": true } }
+      }
+    }
+    """;
+
+byte[] ConfigByteFixture(bool bom = false, int? length = null)
+{
+    var json = Encoding.UTF8.GetBytes(configByteFixtureJson);
+    byte[] bytes = bom ? [0xEF, 0xBB, 0xBF, .. json] : json;
+    if (length is not int byteLength) return bytes;
+
+    var padded = new byte[byteLength];
+    bytes.CopyTo(padded, 0);
+    padded.AsSpan(bytes.Length).Fill((byte)' '); // Trailing JSON whitespace, one byte per space.
+    return padded;
+}
+
+CliResult ValidateConfigByteFixture(byte[] bytes)
 {
     var parent = Scope();
-    var path = Path.Combine(parent, "invalid-utf8.json");
-    File.WriteAllBytes(path, [0x7B, 0x22, 0xC3, 0x28, 0x22, 0x3A, 0x30, 0x7D]);
-    var before = Snapshot(parent);
-    Assert(Run("validate", "--config", path).Code == 2);
-    SameSnapshot(before, parent);
+    var path = Path.Combine(parent, configByteFixturePath);
+    File.WriteAllBytes(path, bytes);
+    Assert(new FileInfo(path).Length == bytes.Length, "Configuration fixture byte length did not match.");
+
+    var result = Run("validate", "--config", path);
+    Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([path]) && File.ReadAllBytes(path).SequenceEqual(bytes),
+        "Validation must leave only the unchanged input file.");
+    return result;
+}
+
+void AssertConfigByteDiagnostic(CliResult result, string code, string message)
+{
+    AssertDiagnostic(result, code, configByteFixtureValue);
+    Assert(!result.Error.Contains(configByteFixturePath, StringComparison.Ordinal), "Diagnostic echoed the configuration path.");
+    var expected = $$"""{"success":false,"code":"{{code}}","message":"{{message}}"}""";
+    Assert(result.Error == expected + Environment.NewLine, "Configuration byte rejection stderr changed.");
+}
+
+foreach (var fixture in new (string Name, int? Length)[]
+{
+    ("validate-accepts-utf8-bom", null),
+    ("validate-accepts-exact-config-byte-limit-including-bom", CompositionCompiler.MaximumConfigurationBytes)
+})
+{
+    Check(fixture.Name, () =>
+    {
+        var result = ValidateConfigByteFixture(ConfigByteFixture(bom: true, length: fixture.Length));
+        Assert(result.Code == 0 && result.Error.Length == 0, "Expected successful validation with empty stderr.");
+        Assert(result.Output.EndsWith(Environment.NewLine, StringComparison.Ordinal)
+            && !result.Output[..^Environment.NewLine.Length].Contains('\n'), "Expected one JSON line on stdout.");
+        using var json = JsonDocument.Parse(result.Output);
+        Assert(json.RootElement.GetProperty("success").GetBoolean()
+            && json.RootElement.GetProperty("status").GetString() == "passed"
+            && json.RootElement.GetProperty("profile").GetString() == "portable-request-reply"
+            && json.RootElement.GetProperty("schemaVersion").GetInt32() == 1, "Expected a successful portable validation result.");
+    });
+}
+
+Check("validate-rejects-one-byte-over-config-limit-including-bom", () =>
+{
+    // Without the three BOM bytes this same JSON payload would fit within the limit.
+    var result = ValidateConfigByteFixture(ConfigByteFixture(bom: true, length: CompositionCompiler.MaximumConfigurationBytes + 1));
+    AssertConfigByteDiagnostic(result, "config.size", "Configuration exceeds the supported UTF-8 byte limit.");
+});
+
+Check("invalid-utf8-config-is-rejected-without-modification", () =>
+{
+    var bytes = ConfigByteFixture();
+    var index = bytes.AsSpan().IndexOf("é"u8);
+    Assert(index >= 0, "Expected a multibyte fixture value.");
+    // Break the UTF-8 sequence in a string where replacement decoding would still leave valid JSON.
+    bytes[index + 1] = (byte)'(';
+    AssertConfigByteDiagnostic(ValidateConfigByteFixture(bytes), "config.encoding", "Configuration must be valid UTF-8.");
 });
 
 string[] SmallArguments(string target) => [.. NewArguments(target), "--profile", "small-api"];
