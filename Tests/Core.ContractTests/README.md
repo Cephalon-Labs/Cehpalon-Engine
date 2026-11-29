@@ -14,6 +14,10 @@ registration, cancellation, synchronous and asynchronous disposal, preservation
 of execution and cleanup failures, concurrent dispatch, shared handlers, and the
 BCL-only assembly boundary. Dispatch telemetry cases exercise first publication,
 bounded outcomes, trace capture and overlap, async cleanup, and callback reentry.
+Shared operation deadline cases hold two calls open on one policy with owned fake
+timers and signals. Only the targeted call expires; the other returns its original
+success result or propagates its own caller cancellation. Each timer is disposed
+exactly once. A watchdog only guards against hangs.
 
 These are local component proofs. Windows26H2 is an observational host, not the
 listed supported Windows evidence required by #3. They do not establish tenant or
