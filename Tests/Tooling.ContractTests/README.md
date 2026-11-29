@@ -7,6 +7,14 @@ handling. It creates isolated temporary fixtures and retains their paths in the
 JSON result for investigation. It never starts generated services or builds the
 generated application.
 
+Offline `validate` byte-boundary checks accept a leading UTF-8 BOM and accept a
+valid configuration padded with JSON whitespace to exactly
+`CompositionCompiler.MaximumConfigurationBytes`, including the BOM. One byte
+over that limit returns `config.size`; malformed UTF-8 returns `config.encoding`.
+Success returns exit 0 with one JSON line on stdout and empty stderr. Both
+rejections return exit 2 with one JSON line on stderr and empty stdout, without
+echoing fixture paths or data. Validation leaves the fixtures unchanged.
+
 The fixed scaffold contains nine files. An internal filesystem interface wraps
 the production physical writer/mover to exercise a failure before and after each
 file write, a failed publication, and a destination created by another writer
