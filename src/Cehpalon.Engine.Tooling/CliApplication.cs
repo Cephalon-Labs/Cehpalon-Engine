@@ -74,7 +74,7 @@ public static class CliApplication
             {
                 "new" => New(Parse(args, "new", ["--name", "--output", "--engine-root", "--profile"]), output, fileSystem),
                 "validate" => Validate(Parse(args, "validate", ["--config", "--profile"]), output, error),
-                _ => throw new UsageFailure("usage.command", "Unknown command or extra arguments to --help/--version.")
+                _ => throw new UsageFailure("usage.command", "Unknown command or extra arguments to --help/--version; use cehpalon --help.")
             };
         }
         catch (UsageFailure failure)
@@ -124,7 +124,7 @@ public static class CliApplication
             // String equality is ordinal; use the matched allowlist literal in the diagnostic.
             var optionIndex = Array.IndexOf(allowed, args[index]);
             if (optionIndex < 0)
-                throw new UsageFailure("usage.option", "Unknown option; use --help for supported arguments.");
+                throw new UsageFailure("usage.option", $"Unknown option; use cehpalon {command} --help.");
             if (index + 1 >= args.Length || string.IsNullOrWhiteSpace(args[index + 1]) || args[index + 1].StartsWith("--", StringComparison.Ordinal))
                 throw new UsageFailure("usage.value", $"Option {allowed[optionIndex]} requires one nonempty value; use cehpalon {command} --help.");
             if (!result.TryAdd(args[index], args[index + 1]))

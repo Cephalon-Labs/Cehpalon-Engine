@@ -37,8 +37,14 @@ A missing, blank, or `--`-prefixed second value still reports `usage.value`;
 an earlier unknown option still reports `usage.option`. Option matching is
 case-sensitive.
 
+An unrecognized argument where `new` or `validate` expects an option reports
+`usage.option` and points to `cehpalon new --help` or `cehpalon validate --help`,
+respectively. An unknown top-level command or extra arguments after global
+`--help` or `--version` reports `usage.command` and points to `cehpalon --help`.
+These rejections happen before filesystem access or module activation.
+
 These diagnostics return exit 2 with one JSON line on stderr (`success`, `code`,
-`message`) and empty stdout, without echoing supplied values or paths.
+`message`) and empty stdout, without echoing unknown tokens, supplied values or paths.
 
 `CliApplication.Run(string[], TextWriter, TextWriter)` returns 0 for success, 2 for
 usage/configuration rejection, and 3 for path/I/O/source failure. Results are JSON;
