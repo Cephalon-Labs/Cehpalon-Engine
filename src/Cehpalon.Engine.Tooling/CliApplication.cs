@@ -139,7 +139,7 @@ public static class CliApplication
 
     private static int Validate(Dictionary<string, string> options, TextWriter output, TextWriter error)
     {
-        var profile = Profile(options);
+        var profile = Profile(options, "validate");
         var configPath = UserPath(Required(options, "--config", "validate"));
         DemandPlainAncestors(configPath);
         var compilation = CompositionCompiler.Compile(ReadConfiguration(configPath), profile == SupportedProfile ? TemplateFiles.Catalog() : SmallApiTemplateFiles.Catalog());
@@ -162,7 +162,7 @@ public static class CliApplication
     {
         var name = Required(options, "--name", "new");
         if (!ValidName(name)) throw new UsageFailure("usage.name", "Use [A-Z][A-Za-z0-9]{0,63}, excluding reserved DOS device names.");
-        var profile = Profile(options);
+        var profile = Profile(options, "new");
         var destination = Path.TrimEndingDirectorySeparator(UserPath(Required(options, "--output", "new")));
         var engineRoot = Path.TrimEndingDirectorySeparator(UserPath(Required(options, "--engine-root", "new")));
         if (engineRoot.IndexOfAny(['%', '$', '@', ';', '*', '?']) >= 0)
@@ -230,11 +230,13 @@ public static class CliApplication
         return 0;
     }
 
-    private static string Profile(Dictionary<string, string> options)
+    // The command is a fixed call-site literal; the rejected profile is never echoed.
+    private static string Profile(Dictionary<string, string> options, string command)
     {
         var profile = options.GetValueOrDefault("--profile", SupportedProfile);
         if (profile is not (SupportedProfile or SmallApiTemplateFiles.Profile))
-            throw new UsageFailure("usage.profile", "Supported profiles are portable-request-reply and small-api.");
+            throw new UsageFailure("usage.profile",
+                $"Supported profiles are {SupportedProfile} and {SmallApiTemplateFiles.Profile}; omit --profile to use {SupportedProfile}. See cehpalon {command} --help.");
         return profile;
     }
 
