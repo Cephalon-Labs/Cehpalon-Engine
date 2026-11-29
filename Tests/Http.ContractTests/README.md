@@ -1,13 +1,17 @@
 # HTTP adapter contracts
 
-Executable tests use DefaultHttpContext with a fixture authenticated principal and probe dispatcher. They exercise typed contracts, protected direct invocation, lazy mapping/authorization metadata, strict and bounded streamed JSON, generic error mapping, infrastructure faults and cancellation propagation before/during dispatch. These are adapter tests, not JWT or tenant-provider qualification. Small API consumer tests own real authenticated network invocation and cross-tenant business effects.
+Executable tests use `DefaultHttpContext` with a fixture authenticated principal and a probe dispatcher. They exercise typed contracts, protected direct invocation, lazy mapping/authorization metadata, strict and bounded streamed JSON, generic error mapping, infrastructure faults and cancellation propagation before/during dispatch. A loopback smoke test covers redaction of an already-returned deadline error.
+
+Separate in-process tests connect the same typed binding to `OperationDeadline` and a real Core-registered handler through `ITransportOperationDispatcher`. Once the handler is waiting asynchronously on its linked token, the test fires a manual deadline timer and holds async disposal open. The handler observes expiry without aborting the request, and HTTP writes a redacted `504` problem (`operation.deadline_exceeded`) only after disposal. A separate control cancels `RequestAborted` without firing the timer; it joins cleanup and propagates cancellation with the original caller token, without writing a response. The wall-clock watchdog only fails a hung test.
+
+This is portable adapter evidence, not a hard timeout or JWT, tenant-provider, network abort, or deployment qualification. Small API consumer tests own real authenticated network invocation and cross-tenant business effects.
 
 Run with the repository's pinned SDK:
 
 ```powershell
-dotnet restore tests/Http.ContractTests/Http.ContractTests.csproj --locked-mode
-dotnet build tests/Http.ContractTests/Http.ContractTests.csproj -c Release --no-restore
-dotnet tests/Http.ContractTests/bin/Release/net11.0/Http.ContractTests.dll --output result.json
+dotnet restore Tests/Http.ContractTests/Http.ContractTests.csproj --locked-mode
+dotnet build Tests/Http.ContractTests/Http.ContractTests.csproj -c Release --no-restore
+dotnet Tests/Http.ContractTests/bin/Release/net11.0/Http.ContractTests.dll --output result.json
 ```
 
 The JSON report and process exit code retain each check and any failure.
