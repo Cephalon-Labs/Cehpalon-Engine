@@ -43,6 +43,12 @@ respectively. An unknown top-level command or extra arguments after global
 `--help` or `--version` reports `usage.command` and points to `cehpalon --help`.
 These rejections happen before filesystem access or module activation.
 
+An unsupported `--profile` value reports `usage.profile` and points to the
+invoked command's exact help (`cehpalon new --help` or `cehpalon validate --help`).
+Profile names are case-sensitive: use `portable-request-reply` or `small-api`, or
+omit `--profile` to use `portable-request-reply`. An unsupported value is never
+echoed and is rejected before reading source or configuration, staging, or activation.
+
 These diagnostics return exit 2 with one JSON line on stderr (`success`, `code`,
 `message`) and empty stdout, without echoing unknown tokens, supplied values or paths.
 

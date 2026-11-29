@@ -225,7 +225,9 @@ const string requiredInput = "RequiredOptionInputFixture";
 const string newOptionError = "Unknown option; use cehpalon new --help.";
 const string validateOptionError = "Unknown option; use cehpalon validate --help.";
 const string commandError = "Unknown command or extra arguments to --help/--version; use cehpalon --help.";
-const string profileError = "Supported profiles are portable-request-reply and small-api.";
+const string profileGuidance = "Supported profiles are portable-request-reply and small-api; omit --profile to use portable-request-reply.";
+const string newProfileError = profileGuidance + " See cehpalon new --help.";
+const string validateProfileError = profileGuidance + " See cehpalon validate --help.";
 const string configValueError = "Option --config requires one nonempty value; use cehpalon validate --help.";
 const string outputValueError = "Option --output requires one nonempty value; use cehpalon new --help.";
 const string validateProfileValueError = "Option --profile requires one nonempty value; use cehpalon validate --help.";
@@ -247,11 +249,11 @@ var requiredOptionDiagnostics = new (string Name, string[] Arguments, int Exit, 
     ("new-invalid-name-before-profile-and-output", ["new", "--name", "invalid-" + requiredInput, "--profile", requiredInput],
         2, "usage.name", "Use [A-Z][A-Za-z0-9]{0,63}, excluding reserved DOS device names."),
     ("new-invalid-profile-before-output", ["new", "--name", requiredInput, "--profile", requiredInput],
-        2, "usage.profile", profileError),
+        2, "usage.profile", newProfileError),
     ("new-output-namespace-before-missing-engine-root", ["new", "--name", requiredInput, "--output", @"\\?\C:\" + requiredInput],
         3, "path.namespace", "Windows device and extended path namespaces are not supported."),
     ("validate-invalid-profile-before-missing-config", ["validate", "--profile", requiredInput],
-        2, "usage.profile", profileError),
+        2, "usage.profile", validateProfileError),
     ("new-malformed-output-before-missing-name", ["new", "--output", " "], 2, "usage.value", outputValueError),
     ("validate-malformed-config-is-not-missing", ["validate", "--config"], 2, "usage.value", configValueError),
     ("new-duplicate-before-missing-name", ["new", "--output", "$target", "--output", "$nested"],
@@ -309,9 +311,24 @@ var unknownArgumentDiagnostics = new (string Name, string[] Arguments, int Exit,
     ("extra-argument-to-global-version", ["--version", "validate", "--config", "$config"],
         2, "usage.command", commandError)
 };
+var profileDiagnostics = new (string Name, string[] Arguments, int Exit, string Code, string Message)[]
+{
+    ("new-unsupported-profile-before-source-read", ["new", "--name", "Demo", "--output", "$target", "--engine-root", "$source", "--profile", requiredInput],
+        2, "usage.profile", newProfileError),
+    ("new-profile-case-variant-before-source-path-check", ["new", "--name", "Demo", "--output", "$target", "--engine-root", "$namespace", "--profile", "Portable-request-reply"],
+        2, "usage.profile", newProfileError),
+    ("validate-unsupported-profile-before-config-read", ["validate", "--config", "$config", "--profile", requiredInput],
+        2, "usage.profile", validateProfileError),
+    ("validate-profile-case-variant-before-config-path-check", ["validate", "--config", "$namespace", "--profile", "Small-api"],
+        2, "usage.profile", validateProfileError),
+    ("new-unknown-option-before-unsupported-profile", ["new", "--name", "Demo", "--profile", requiredInput, nextOption, "value"],
+        2, "usage.option", newOptionError),
+    ("validate-duplicate-option-before-unsupported-profile", ["validate", "--profile", requiredInput, "--profile", "small-api"],
+        2, "usage.duplicate", "Option --profile must not be repeated; use cehpalon validate --help.")
+};
 foreach (var scenario in requiredOptionDiagnostics
     .Select(test => (Name: "required-option-" + test.Name, test.Arguments, test.Exit, test.Code, test.Message))
-    .Concat(optionValueDiagnostics).Concat(duplicateOptionDiagnostics).Concat(unknownArgumentDiagnostics))
+    .Concat(optionValueDiagnostics).Concat(duplicateOptionDiagnostics).Concat(unknownArgumentDiagnostics).Concat(profileDiagnostics))
 {
     Check(scenario.Name, () =>
     {
@@ -324,6 +341,7 @@ foreach (var scenario in requiredOptionDiagnostics
             "$source" => Path.Combine(parent, requiredInput + "Source"),
             "$engine" => engineRoot,
             "$config" => Path.Combine(parent, requiredInput + ".json"),
+            "$namespace" => @"\\?\C:\" + requiredInput,
             _ => value
         }).ToArray();
         var writes = 0;
@@ -430,8 +448,14 @@ Check("same-options-generate-identical-relative-file-bytes", () =>
     var parent = Scope();
     var first = Path.Combine(parent, "first");
     var second = Path.Combine(parent, "second");
-    Assert(Run(NewArguments(first)).Code == 0);
-    Assert(Run([.. NewArguments(second), "--profile", "portable-request-reply"]).Code == 0);
+    var omitted = Run(NewArguments(first));
+    var explicitProfile = Run([.. NewArguments(second), "--profile", "portable-request-reply"]);
+    foreach (var result in new[] { omitted, explicitProfile })
+    {
+        Assert(result.Code == 0 && result.Error.Length == 0);
+        using var json = JsonDocument.Parse(result.Output);
+        Assert(json.RootElement.GetProperty("profile").GetString() == "portable-request-reply");
+    }
     var expected = Snapshot(first);
     SameSnapshot(expected, second);
 });
@@ -835,8 +859,14 @@ Check("valid-generated-config-validates-without-changing-files", () =>
     var target = Path.Combine(parent, "output");
     Assert(Run(NewArguments(target)).Code == 0);
     var before = Snapshot(parent);
-    var result = Run("validate", "--config", Path.Combine(target, "appsettings.json"));
+    var config = Path.Combine(target, "appsettings.json");
+    var result = Run("validate", "--config", config);
     Assert(result.Code == 0 && result.Error.Length == 0, "Generated config rejected: " + result.Error);
+    using var json = JsonDocument.Parse(result.Output);
+    Assert(json.RootElement.GetProperty("profile").GetString() == "portable-request-reply");
+    var explicitProfile = Run("validate", "--config", config, "--profile", "portable-request-reply");
+    Assert(explicitProfile.Code == 0 && explicitProfile.Error.Length == 0);
+    Assert(result.Output == explicitProfile.Output, "Omitting --profile should yield the same result as the explicit portable profile.");
     SameSnapshot(before, parent);
 });
 
