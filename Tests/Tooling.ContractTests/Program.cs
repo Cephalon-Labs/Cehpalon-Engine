@@ -222,7 +222,9 @@ foreach (var invocation in new (string Name, string Code, string[] Arguments)[]
     Check(invocation.Name, () => AssertDiagnostic(Run(invocation.Arguments), invocation.Code, rejectedHelpInput));
 
 const string requiredInput = "RequiredOptionInputFixture";
-const string optionError = "Unknown option; use --help for supported arguments.";
+const string newOptionError = "Unknown option; use cehpalon new --help.";
+const string validateOptionError = "Unknown option; use cehpalon validate --help.";
+const string commandError = "Unknown command or extra arguments to --help/--version; use cehpalon --help.";
 const string profileError = "Supported profiles are portable-request-reply and small-api.";
 const string configValueError = "Option --config requires one nonempty value; use cehpalon validate --help.";
 const string outputValueError = "Option --output requires one nonempty value; use cehpalon new --help.";
@@ -254,9 +256,9 @@ var requiredOptionDiagnostics = new (string Name, string[] Arguments, int Exit, 
     ("validate-malformed-config-is-not-missing", ["validate", "--config"], 2, "usage.value", configValueError),
     ("new-duplicate-before-missing-name", ["new", "--output", "$target", "--output", "$nested"],
         2, "usage.duplicate", "Option --output must not be repeated; use cehpalon new --help."),
-    ("new-mixed-help-before-missing-output", ["new", "--name", requiredInput, "--help"], 2, "usage.option", optionError),
-    ("validate-mixed-help-before-missing-config", ["validate", "--profile", "small-api", "--help"], 2, "usage.option", optionError),
-    ("validate-unknown-argument-before-missing-config", ["validate", "--" + requiredInput, "value"], 2, "usage.option", optionError)
+    ("new-mixed-help-before-missing-output", ["new", "--name", requiredInput, "--help"], 2, "usage.option", newOptionError),
+    ("validate-mixed-help-before-missing-config", ["validate", "--profile", "small-api", "--help"], 2, "usage.option", validateOptionError),
+    ("validate-unknown-argument-before-missing-config", ["validate", "--" + requiredInput, "value"], 2, "usage.option", validateOptionError)
 };
 var optionValueDiagnostics = new (string Name, string[] Arguments, int Exit, string Code, string Message)[]
 {
@@ -290,13 +292,26 @@ var duplicateOptionDiagnostics = new (string Name, string[] Arguments, int Exit,
     ("duplicate-option-validate-option-like-second-value", ["validate", "--config", "$config", "--config", nextOption],
         2, "usage.value", configValueError),
     ("duplicate-option-validate-earlier-unknown-stays-unknown", ["validate", "--config", "$config", nextOption, requiredInput, "--config", "$nested"],
-        2, "usage.option", optionError),
+        2, "usage.option", validateOptionError),
     ("duplicate-option-new-case-variant-is-unknown", ["new", "--output", "$target", "--Output", "$nested"],
-        2, "usage.option", optionError)
+        2, "usage.option", newOptionError)
+};
+var unknownArgumentDiagnostics = new (string Name, string[] Arguments, int Exit, string Code, string Message)[]
+{
+    ("unknown-argument-new-before-source-read", ["new", "--name", requiredInput, "--output", "$target", "--engine-root", "$source", nextOption, requiredInput + "Value"],
+        2, "usage.option", newOptionError),
+    ("unknown-positional-argument-validate-before-config-read", ["validate", "--config", "$config", requiredInput + "Positional"],
+        2, "usage.option", validateOptionError),
+    ("unknown-top-level-command", ["unknown-" + requiredInput, "--config", "$config"],
+        2, "usage.command", commandError),
+    ("extra-argument-to-global-help", ["--help", "new", nextOption, requiredInput + "Value"],
+        2, "usage.command", commandError),
+    ("extra-argument-to-global-version", ["--version", "validate", "--config", "$config"],
+        2, "usage.command", commandError)
 };
 foreach (var scenario in requiredOptionDiagnostics
     .Select(test => (Name: "required-option-" + test.Name, test.Arguments, test.Exit, test.Code, test.Message))
-    .Concat(optionValueDiagnostics).Concat(duplicateOptionDiagnostics))
+    .Concat(optionValueDiagnostics).Concat(duplicateOptionDiagnostics).Concat(unknownArgumentDiagnostics))
 {
     Check(scenario.Name, () =>
     {
@@ -1113,7 +1128,7 @@ Check("small-api-unknown-option-rejection-keeps-exact-stderr", () =>
 {
     var result = Run("validate", "--profile", "small-api", "--unknown", "rejected-option-fixture");
     AssertDiagnostic(result, "usage.option", "rejected-option-fixture");
-    Assert(result.Error == """{"success":false,"code":"usage.option","message":"Unknown option; use --help for supported arguments."}""" + Environment.NewLine);
+    Assert(result.Error == """{"success":false,"code":"usage.option","message":"Unknown option; use cehpalon validate --help."}""" + Environment.NewLine);
 });
 
 Check("small-api-missing-config-rejection-keeps-exact-stderr", () =>
