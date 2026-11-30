@@ -1337,6 +1337,41 @@ Check("small-api-publication-collision-keeps-outsider-bytes", () =>
     Assert(Directory.EnumerateDirectories(parent).Single() == target && Directory.EnumerateFiles(target).Count() == 1);
 });
 
+Check("small-api-publication-io-failure-cleans-owned-stage-and-allows-retry", () =>
+{
+    var parent = Scope();
+    var target = Path.Combine(parent, "consumer");
+    var neighbor = Path.Combine(parent, "neighbor.bin");
+    byte[] sentinel = [0, 255, 13, 10, 1];
+    File.WriteAllBytes(neighbor, sentinel);
+    var physical = new PhysicalToolingFileSystem();
+    var moves = 0;
+    Dictionary<string, string>? staged = null;
+    var fs = new DelegatingFileSystem(physical.WriteAllBytes, (stage, destination) =>
+    {
+        moves++;
+        Assert(destination == target && Path.GetDirectoryName(stage) == parent, "Expected a sibling stage for the requested target.");
+        Assert(!Directory.Exists(target) && !File.Exists(target), "Target already exists at publication.");
+        var files = Snapshot(stage);
+        Assert(files.Keys.Order(StringComparer.Ordinal).SequenceEqual(smallFiles.Order(StringComparer.Ordinal))
+            && !Directory.EnumerateDirectories(stage).Any(), "Publication attempted without the exact Small API scaffold in staging.");
+        staged = files;
+        throw new IOException("Injected Small API publication failure (private detail).");
+    });
+
+    var result = Invoke(SmallArguments(target), fs);
+    Assert(moves == 1 && staged is not null, "Expected exactly one publish attempt to reach the injected fault.");
+    Assert(result.Code == 3 && result.Output.Length == 0, "Expected exit 3 and empty stdout after publication failure.");
+    Assert(result.Error == """{"success":false,"code":"path.io","message":"The source, configuration or output path could not be safely read or written."}""" + Environment.NewLine,
+        "Expected the fixed path.io stderr line without exception details.");
+    Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([neighbor]), "Failure left a target or staging residue, or removed the neighbor.");
+    Assert(File.ReadAllBytes(neighbor).SequenceEqual(sentinel), "Failure changed neighboring bytes.");
+
+    var retry = Run(SmallArguments(target));
+    Assert(retry.Code == 0 && retry.Error.Length == 0, "Retry at the same target failed: " + retry.Error);
+    SameSnapshot(staged!, target);
+});
+
 var output = new
 {
     schemaVersion = 1,
