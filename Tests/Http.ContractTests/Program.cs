@@ -279,6 +279,42 @@ await Check("request-cancellation-token-reaches-dispatch-and-propagates", async 
     catch (OperationCanceledException) { }
     Assert(probe.LastToken == source.Token && probe.Calls == 1 && Body(context) == "");
 });
+await Check("caller-abort-suppresses-late-success-without-response", async () =>
+{
+    var watchdog = TimeSpan.FromSeconds(15); // Bounds a hung fixture; it does not drive caller cancellation.
+    using var caller = new CancellationTokenSource();
+    var dispatcher = new LateSuccessDispatcher();
+    using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(dispatcher).BuildServiceProvider();
+    var context = Context();
+    context.RequestServices = services;
+    context.RequestAborted = caller.Token;
+    using var requestBody = context.Request.Body;
+    using var originalResponseBody = context.Response.Body;
+    using var responseBody = new ResponseWriteProbe();
+    context.Response.Body = responseBody;
+
+    var execution = OperationHttpAdapter.ExecuteAsync(context, binding);
+    try
+    {
+        var token = await dispatcher.Entered.Task.WaitAsync(watchdog);
+        Assert(token == caller.Token && !token.IsCancellationRequested && !execution.IsCompleted,
+            "Dispatch must be pending with the live caller token before abort.");
+        caller.Cancel();
+        dispatcher.Release();
+
+        try { await execution.WaitAsync(watchdog); throw new InvalidOperationException("Caller cancellation was swallowed."); }
+        catch (OperationCanceledException error) { Assert(error.CancellationToken == caller.Token, "Expected the original caller token."); }
+        Assert(dispatcher.Calls == 1 && dispatcher.Completion.IsCompletedSuccessfully, "Dispatch must return normally exactly once.");
+        Assert(context.Response.ContentType is null && responseBody.WriteAttempts == 0 && responseBody.Length == 0,
+            "The adapter must not set a content type or attempt to write a response after caller abort.");
+    }
+    finally
+    {
+        dispatcher.Release();
+        try { await Task.WhenAll(execution, dispatcher.Completion).WaitAsync(watchdog); }
+        catch (OperationCanceledException error) when (caller.IsCancellationRequested && error.CancellationToken == caller.Token) { }
+    }
+});
 await Check("pre-cancelled-request-does-zero-work", async () =>
 {
     using var source = new CancellationTokenSource(); source.Cancel();
@@ -615,6 +651,37 @@ public sealed class Probe : ITransportOperationDispatcher
             : OperationResult<TResponse>.Failure(ResultError));
     }
 }
+sealed class LateSuccessDispatcher : ITransportOperationDispatcher
+{
+    private readonly TaskCompletionSource<OperationResult<Output>> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<CancellationToken> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task Completion => completion.Task;
+    public int Calls { get; private set; }
+
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext context, string operationId,
+        TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
+    {
+        Calls++;
+        // This fixture serves the Input/Output binding and deliberately does not observe cancellation.
+        var pendingResult = (Task<OperationResult<TResponse>>)(object)completion.Task;
+        Entered.TrySetResult(cancellationToken);
+        return new(pendingResult);
+    }
+
+    public void Release() => completion.TrySetResult(OperationResult<Output>.Success(new Output("late success")));
+}
+
+sealed class ResponseWriteProbe : MemoryStream
+{
+    public int WriteAttempts { get; private set; }
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        WriteAttempts++;
+        return base.WriteAsync(buffer, cancellationToken);
+    }
+}
+
 sealed class DeadlineBridge(OperationDispatcher dispatcher, OperationDeadline deadline, OperationConcurrencyBudget? budget) : ITransportOperationDispatcher
 {
     public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
