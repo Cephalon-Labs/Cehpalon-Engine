@@ -746,6 +746,45 @@ foreach (var invalidSource in new (string Name, string Path, string Text)[]
     });
 }
 
+Check("scaffold-enforces-per-file-source-byte-limit", () =>
+{
+    const int byteLimit = 4 * 1024 * 1024;
+    const string relativePath = "src/Cehpalon.Engine.Core/Contracts.cs";
+    var source = CreateSourceFixture(Scope());
+    var input = Path.Combine(source, relativePath.Replace('/', Path.DirectorySeparatorChar));
+    using (var file = File.Open(input, FileMode.Append))
+    {
+        // Keep the copied C# valid, and make the UTF-8 byte count differ from the character count.
+        file.Write("\n// source-size-boundary-fixture é "u8);
+        var padding = new byte[checked((int)(byteLimit - file.Length - 1))];
+        padding.AsSpan().Fill((byte)' ');
+        file.Write(padding);
+        file.WriteByte((byte)'\n');
+    }
+    Assert(new FileInfo(input).Length == byteLimit, "Expected a source fixture of exactly 4 MiB.");
+
+    var acceptedTarget = Path.Combine(Scope(), "consumer");
+    var accepted = Run(NewArguments(acceptedTarget, root: source));
+    Assert(accepted.Code == 0 && accepted.Error.Length == 0, "Expected successful scaffolding at exactly 4 MiB; got exit " + accepted.Code);
+    Assert(Snapshot(acceptedTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(expectedFiles.Order(StringComparer.Ordinal)),
+        "Expected the complete scaffold at the byte limit.");
+    using var manifest = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(acceptedTarget, "engine-source.json")));
+    var observed = manifest.RootElement.GetProperty("inputs").EnumerateArray().Single(item => item.GetProperty("path").GetString() == relativePath);
+    Assert(observed.GetProperty("bytes").GetInt64() == byteLimit, "The scaffold must record the full source input size.");
+
+    using (var file = File.Open(input, FileMode.Append))
+        file.WriteByte((byte)' ');
+    Assert(new FileInfo(input).Length == byteLimit + 1, "Expected the same source fixture one byte over 4 MiB.");
+
+    var rejectedParent = Scope();
+    var rejectedTarget = Path.Combine(rejectedParent, "consumer");
+    var rejected = Run(NewArguments(rejectedTarget, root: source));
+    Assert(rejected.Code == 3 && rejected.Output.Length == 0, "Expected exit 3 with empty stdout one byte over the limit.");
+    Assert(rejected.Error == """{"success":false,"code":"source.size","message":"An Engine source input exceeds the supported limit."}""" + Environment.NewLine,
+        "Expected the fixed source.size stderr line without paths or source text.");
+    AssertNoPublish(rejectedParent, rejectedTarget);
+});
+
 foreach (var metacharacter in new[] { ";", "%", "$", "@" })
 {
     Check("msbuild-metacharacter-in-source-path-rejected-" + metacharacter, () =>

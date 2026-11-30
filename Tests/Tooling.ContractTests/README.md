@@ -63,6 +63,12 @@ and Docs/Samples sibling directories with dummy `.git` markers; it does not requ
 checkouts or claim git-attested provenance. Windows-only extended-path alias
 checks supplement cross-host lexical rejection of device namespaces. Actual
 source-checkout and generated compiler proof remains separate.
+The portable scaffold also accepts a required C# input padded with a comment to
+exactly 4 MiB (4,194,304 bytes) in a private fake checkout, publishes the complete
+scaffold, and records that size in `engine-source.json`. The same input one byte
+over the limit returns exit 3, empty stdout, and a fixed `source.size` stderr line
+without absolute paths or source text. The fresh destination parent remains empty,
+with neither a scaffold nor staging residue.
 An additional regression distinguishes the actual checkout from a same-named
 outer runner directory, preserving allowed `.local` output on hosted runners.
 
