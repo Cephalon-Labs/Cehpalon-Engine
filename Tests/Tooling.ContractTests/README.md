@@ -27,6 +27,12 @@ empty stderr. Both rejections return exit 2 with one JSON line on stderr and
 empty stdout, without echoing fixture paths or data. Validation preserves input
 bytes and creates no output files or directories.
 
+With API and GraphQL enabled and Worker explicitly disabled, offline
+`validate --profile small-api` exits 0 with empty stderr and reports the exact
+activation order `host`, `api`, `graphql`. The `modules` array retains the
+`worker` decision with `isEnabled: false` and reason `explicit Enabled:false`.
+Validation leaves the input bytes unchanged and creates no artifacts.
+
 The fixed scaffold contains nine files. An internal filesystem interface wraps
 the production physical writer/mover to exercise a failure before and after each
 file write, a failed publication, and a destination created by another writer
