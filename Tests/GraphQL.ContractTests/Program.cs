@@ -194,6 +194,101 @@ await Check("operation-deadline-is-a-redacted-graphql-field-error", async () =>
         "The operation deadline expired." && !response.Body.Contains("private"), response.Body);
 });
 await application.StopAsync();
+
+await Check("cooperative-operation-deadline-joins-handler-cleanup-before-graphql-field-error", async () =>
+{
+    var watchdog = TimeSpan.FromSeconds(15); // Failure bound only; expiry is driven by the test clock.
+    using var caller = new CancellationTokenSource();
+    var clock = new ManualDeadlineClock();
+    var deadline = new OperationDeadline(TimeSpan.FromMinutes(1), clock);
+    var probe = new CooperativeDeadlineProbe();
+    var responseStarted = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+    OperationBinding<Request, Response> deadlineBinding = new("catalog.deadline", _ => null);
+    var registry = new OperationRegistryBuilder()
+        .Register<Request, Response>(deadlineBinding.OperationId, () => new CooperativeDeadlineProbe.Handler(probe)).Build();
+    var deadlineCatalog = new GraphQLOperationCatalog.Builder().AddQuery("deadlineItem", deadlineBinding).Build();
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    host.Services.AddSingleton<ITransportOperationDispatcher>(new DeadlineBridge(new OperationDispatcher(registry), deadline, probe));
+    host.Services.AddCehpalonGraphQL(deadlineCatalog);
+    await using var app = host.Build();
+    app.Use(async (http, next) =>
+    {
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "fixture")], "test-fixture"));
+        http.Response.OnStarting(() =>
+        {
+            responseStarted.SetResult(probe.Disposals);
+            return Task.CompletedTask;
+        });
+        await next(http);
+    });
+    app.MapCehpalonGraphQL();
+
+    using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+    async Task<(HttpStatusCode Status, string Body)> SendAsync()
+    {
+        const string query = "{expired: deadlineItem(input:{tenant:\"A\",id:17}){id}}";
+        using var content = new StringContent(Envelope(query), Encoding.UTF8, "application/json");
+        using var response = await loopback.PostAsync("/graphql", content, caller.Token);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync(caller.Token));
+    }
+
+    Task<(HttpStatusCode Status, string Body)>? pending = null;
+    try
+    {
+        using var startup = new CancellationTokenSource(watchdog);
+        await app.StartAsync(startup.Token);
+        loopback.BaseAddress = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single());
+        pending = SendAsync();
+        var (input, linked) = await probe.Entered.Task.WaitAsync(watchdog);
+        var (httpAbort, resolverToken) = await probe.RequestTokens.Task.WaitAsync(watchdog);
+        Assert(input == new Request("A", 17), "The registered handler did not receive the typed GraphQL input.");
+        Assert(linked.CanBeCanceled && linked != resolverToken && linked != httpAbort && !linked.IsCancellationRequested,
+            "The registered handler must enter with a live deadline-linked token.");
+
+        clock.Expire();
+        await probe.Disposing.Task.WaitAsync(watchdog);
+        Assert(linked.IsCancellationRequested && probe.ObservedCancellation == linked,
+            "The handler did not observe cancellation of its deadline-linked token.");
+        Assert(!caller.IsCancellationRequested && !httpAbort.IsCancellationRequested && !resolverToken.IsCancellationRequested,
+            "Deadline expiry must not abort the GraphQL request or its HTTP caller.");
+        Assert(!responseStarted.Task.IsCompleted && !pending.IsCompleted, "The response must wait for handler cleanup.");
+
+        probe.ReleaseDisposal.SetResult();
+        var (status, body) = await pending.WaitAsync(watchdog);
+        Assert(await responseStarted.Task.WaitAsync(watchdog) == 1 && probe.Disposals == 1,
+            "Exactly one owned handler must finish disposal before response headers start.");
+        Assert(status == HttpStatusCode.OK, body);
+        using var actual = JsonDocument.Parse(body);
+        var root = actual.RootElement;
+        var error = root.GetProperty("errors").EnumerateArray().Single();
+        Assert(root.GetProperty("data").GetProperty("expired").ValueKind == JsonValueKind.Null
+            && error.GetProperty("path").EnumerateArray().Single().GetString() == "expired"
+            && error.GetProperty("extensions").GetProperty("code").GetString() == "operation.deadline_exceeded"
+            && error.GetProperty("message").GetString() == "The operation deadline expired."
+            && !body.Contains("private handler cancellation details", StringComparison.Ordinal), body);
+    }
+    finally
+    {
+        probe.ReleaseExecution.TrySetResult();
+        probe.ReleaseDisposal.TrySetResult();
+        try
+        {
+            if (pending is not null)
+            {
+                if (!pending.IsCompleted) caller.Cancel();
+                try { await pending.WaitAsync(watchdog); }
+                catch (OperationCanceledException) when (caller.IsCancellationRequested) { }
+            }
+        }
+        finally
+        {
+            using var stopBudget = new CancellationTokenSource(watchdog);
+            await app.StopAsync(stopBudget.Token);
+        }
+    }
+});
 var report=new { scope="Experimental loopback HTTP adapter fixture; no JWT/IdP, tenant authority, TLS or supported-Windows proof",passed=checks.Count-failed,failed,checks };
 var json=JsonSerializer.Serialize(report,new JsonSerializerOptions{WriteIndented=true});
 var output=args.FirstOrDefault(arg=>arg.StartsWith("--output="))?[9..];
@@ -256,6 +351,84 @@ public sealed class Fixture : ITransportOperationDispatcher
         return OperationResult<TResponse>.Success((TResponse)(object)new Response(input.Tenant,input.Id,"fixture-"+input.Tenant));
     }
 }
+sealed class DeadlineBridge(OperationDispatcher dispatcher, OperationDeadline deadline, CooperativeDeadlineProbe probe)
+    : ITransportOperationDispatcher
+{
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
+    {
+        probe.RequestTokens.SetResult((httpContext.RequestAborted, cancellationToken));
+        return deadline.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request, operationContext, cancellationToken);
+    }
+}
+
+sealed class CooperativeDeadlineProbe
+{
+    public TaskCompletionSource<(CancellationToken HttpAbort, CancellationToken Resolver)> RequestTokens { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<(Request Input, CancellationToken Linked)> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseExecution { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource Disposing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseDisposal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public CancellationToken ObservedCancellation { get; private set; }
+    private int disposals;
+    public int Disposals => Volatile.Read(ref disposals);
+
+    public sealed class Handler(CooperativeDeadlineProbe probe) : IOperationHandler<Request, Response>, IAsyncDisposable
+    {
+        public async ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token)
+        {
+            var execution = probe.ReleaseExecution.Task.WaitAsync(token);
+            probe.Entered.SetResult((request, token));
+            try { await execution; }
+            catch (OperationCanceledException error)
+            {
+                probe.ObservedCancellation = error.CancellationToken;
+                throw new OperationCanceledException("private handler cancellation details", error.CancellationToken);
+            }
+            throw new InvalidOperationException("The handler was released without observing cancellation.");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            var release = probe.ReleaseDisposal.Task;
+            probe.Disposing.SetResult();
+            await release;
+            Interlocked.Increment(ref probe.disposals);
+        }
+    }
+}
+
+sealed class ManualDeadlineClock : TimeProvider
+{
+    private ManualTimer? timer;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        if (dueTime <= TimeSpan.Zero || period != Timeout.InfiniteTimeSpan)
+            throw new InvalidOperationException("Expected a finite, one-shot deadline.");
+        var created = new ManualTimer(callback, state);
+        if (Interlocked.CompareExchange(ref timer, created, null) is not null)
+            throw new InvalidOperationException("Expected exactly one deadline timer.");
+        return created;
+    }
+
+    public void Expire() => (Volatile.Read(ref timer) ?? throw new InvalidOperationException("No deadline timer was created.")).Fire();
+
+    private sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
+    {
+        private int inactive;
+        public void Fire()
+        {
+            if (Interlocked.Exchange(ref inactive, 1) != 0)
+                throw new InvalidOperationException("The deadline timer was already fired or disposed.");
+            callback(state);
+        }
+        public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+        public void Dispose() => Interlocked.Exchange(ref inactive, 1);
+        public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+    }
+}
+
 public sealed class UnknownLengthContent : HttpContent
 {
     private readonly byte[] _bytes;
