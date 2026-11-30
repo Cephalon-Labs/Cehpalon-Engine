@@ -195,7 +195,12 @@ await Check("operation-deadline-is-a-redacted-graphql-field-error", async () =>
 });
 await application.StopAsync();
 
-await Check("cooperative-operation-deadline-joins-handler-cleanup-before-graphql-field-error", async () =>
+await Check("cooperative-operation-deadline-joins-handler-cleanup-before-graphql-field-error", () =>
+    CheckCooperativeDeadlineAsync(expire: true));
+await Check("graphql-caller-abort-with-deadline-cancels-linked-handler-and-finishes-cleanup", () =>
+    CheckCooperativeDeadlineAsync(expire: false));
+
+async Task CheckCooperativeDeadlineAsync(bool expire)
 {
     var watchdog = TimeSpan.FromSeconds(15); // Failure bound only; expiry is driven by the test clock.
     using var caller = new CancellationTokenSource();
@@ -246,6 +251,37 @@ await Check("cooperative-operation-deadline-joins-handler-cleanup-before-graphql
         Assert(input == new Request("A", 17), "The registered handler did not receive the typed GraphQL input.");
         Assert(linked.CanBeCanceled && linked != resolverToken && linked != httpAbort && !linked.IsCancellationRequested,
             "The registered handler must enter with a live deadline-linked token.");
+        Assert(clock.IsArmed, "The operation must install a live deadline timer before handler entry.");
+
+        if (!expire)
+        {
+            Assert(!caller.IsCancellationRequested && !httpAbort.IsCancellationRequested && !resolverToken.IsCancellationRequested
+                && !pending.IsCompleted, "The caller must abort an active request after handler entry.");
+            caller.Cancel();
+            try
+            {
+                var response = await pending.WaitAsync(watchdog);
+                throw new InvalidOperationException($"The canceled caller received HTTP {response.Status}: {response.Body}");
+            }
+            catch (OperationCanceledException canceled) when (pending.IsCanceled && canceled.CancellationToken == caller.Token)
+            {
+                // The loopback caller got its own cancellation, not a GraphQL response.
+            }
+
+            await probe.Disposing.Task.WaitAsync(watchdog);
+            Assert(httpAbort.IsCancellationRequested && resolverToken.IsCancellationRequested
+                && linked.IsCancellationRequested && probe.ObservedCancellation == linked,
+                "The HTTP abort must reach the resolver and cancel the token observed by the registered handler.");
+            Assert(clock.IsArmed, "The caller abort must reach the handler without firing the deadline timer.");
+            Assert(!probe.DispatchFinished.Task.IsCompleted && probe.Disposals == 0 && !responseStarted.Task.IsCompleted,
+                "While owned cleanup is held, dispatch must not finish and response headers must not start.");
+
+            probe.ReleaseDisposal.SetResult();
+            var (cancellation, disposals) = await probe.DispatchFinished.Task.WaitAsync(watchdog);
+            Assert(cancellation == resolverToken, "The deadline wrapper must propagate resolver cancellation, not return a deadline error.");
+            Assert(disposals == 1, "The deadline wrapper must finish after exactly one owned async disposal.");
+            return;
+        }
 
         clock.Expire();
         await probe.Disposing.Task.WaitAsync(watchdog);
@@ -288,7 +324,7 @@ await Check("cooperative-operation-deadline-joins-handler-cleanup-before-graphql
             await app.StopAsync(stopBudget.Token);
         }
     }
-});
+}
 var report=new { scope="Experimental loopback HTTP adapter fixture; no JWT/IdP, tenant authority, TLS or supported-Windows proof",passed=checks.Count-failed,failed,checks };
 var json=JsonSerializer.Serialize(report,new JsonSerializerOptions{WriteIndented=true});
 var output=args.FirstOrDefault(arg=>arg.StartsWith("--output="))?[9..];
@@ -354,11 +390,24 @@ public sealed class Fixture : ITransportOperationDispatcher
 sealed class DeadlineBridge(OperationDispatcher dispatcher, OperationDeadline deadline, CooperativeDeadlineProbe probe)
     : ITransportOperationDispatcher
 {
-    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+    public async ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
         string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
     {
         probe.RequestTokens.SetResult((httpContext.RequestAborted, cancellationToken));
-        return deadline.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request, operationContext, cancellationToken);
+        CancellationToken? observedCancellation = null;
+        try
+        {
+            return await deadline.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request, operationContext, cancellationToken);
+        }
+        catch (OperationCanceledException error)
+        {
+            observedCancellation = error.CancellationToken;
+            throw;
+        }
+        finally
+        {
+            probe.DispatchFinished.SetResult((observedCancellation, probe.Disposals));
+        }
     }
 }
 
@@ -369,6 +418,7 @@ sealed class CooperativeDeadlineProbe
     public TaskCompletionSource ReleaseExecution { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource Disposing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource ReleaseDisposal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<(CancellationToken? Cancellation, int Disposals)> DispatchFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public CancellationToken ObservedCancellation { get; private set; }
     private int disposals;
     public int Disposals => Volatile.Read(ref disposals);
@@ -401,6 +451,7 @@ sealed class CooperativeDeadlineProbe
 sealed class ManualDeadlineClock : TimeProvider
 {
     private ManualTimer? timer;
+    public bool IsArmed => Volatile.Read(ref timer)?.IsArmed == true;
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
@@ -417,6 +468,7 @@ sealed class ManualDeadlineClock : TimeProvider
     private sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
     {
         private int inactive;
+        public bool IsArmed => Volatile.Read(ref inactive) == 0;
         public void Fire()
         {
             if (Interlocked.Exchange(ref inactive, 1) != 0)
