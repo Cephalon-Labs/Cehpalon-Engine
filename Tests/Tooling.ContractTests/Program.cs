@@ -117,28 +117,53 @@ void UsageWithoutFiles(params string[] arguments)
     AssertNoPublish(parent, target);
 }
 
-Check("help-without-filesystem-work", () =>
+Check("top-level-introspection-json-and-no-filesystem-work", () =>
 {
-    var before = Snapshot(runRoot);
-    var result = Run("--help");
-    Assert(result.Code == 0 && result.Output.Contains("new", StringComparison.Ordinal) && result.Output.Contains("validate", StringComparison.Ordinal));
-    Assert(result.Error.Length == 0);
-    SameSnapshot(before, runRoot);
-});
-Check("version-without-filesystem-work", () =>
-{
-    var before = Snapshot(runRoot);
-    var result = Run("--version");
-    Assert(result.Code == 0 && !string.IsNullOrWhiteSpace(result.Output) && result.Error.Length == 0);
-    SameSnapshot(before, runRoot);
-});
+    var parent = Scope();
+    var sentinel = Path.Combine(parent, "keep.txt");
+    File.WriteAllText(sentinel, "Owned introspection fixture.");
+    var before = Snapshot(parent);
+    var previousDirectory = Directory.GetCurrentDirectory();
 
-Check("no-command-shows-help-without-filesystem-work", () =>
-{
-    var before = Snapshot(runRoot);
-    var result = Run();
-    Assert(result.Code == 0 && result.Error.Length == 0 && result.Output.Contains("new", StringComparison.Ordinal));
-    SameSnapshot(before, runRoot);
+    (string Output, string Version) ReadIntrospection(string label, string[] arguments, bool expectCommands = false)
+    {
+        var writes = 0;
+        var moves = 0;
+        var fileSystem = new DelegatingFileSystem((_, _) => writes++, (_, _) => moves++);
+        var result = Invoke(arguments, fileSystem);
+        Assert(writes == 0 && moves == 0, $"{label}: must not write or publish through the filesystem seam.");
+        Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([sentinel]), $"{label}: working directory entries changed.");
+        SameSnapshot(before, parent);
+        Assert(result.Code == 0 && result.Error.Length == 0, $"{label}: expected exit 0 and empty stderr; got exit {result.Code}.");
+        Assert(result.Output.EndsWith(Environment.NewLine, StringComparison.Ordinal)
+            && result.Output[..^Environment.NewLine.Length].IndexOfAny(['\r', '\n']) < 0,
+            $"{label}: expected exactly one newline-terminated JSON stdout line.");
+        using var document = JsonDocument.Parse(result.Output);
+        var root = document.RootElement;
+        Assert(root.GetProperty("success").ValueKind == JsonValueKind.True, $"{label}: expected success: true.");
+        var version = root.GetProperty("version").GetString();
+        Assert(!string.IsNullOrWhiteSpace(version), $"{label}: expected a nonempty version string.");
+        if (expectCommands)
+            Assert(root.GetProperty("commands").EnumerateArray().Select(command => command.GetString()).SequenceEqual([
+                "new --name <ASCIIUpperIdentifier> --output <new-directory> --engine-root <existing-checkout> [--profile portable-request-reply|small-api]",
+                "validate --config <file> [--profile portable-request-reply|small-api]", "--help", "--version"
+            ]), $"{label}: unexpected top-level command inventory.");
+        return (result.Output, version!);
+    }
+
+    try
+    {
+        Directory.SetCurrentDirectory(parent);
+        var help = ReadIntrospection("--help", ["--help"], expectCommands: true);
+        var noArgs = ReadIntrospection("no arguments", []);
+        var version = ReadIntrospection("--version", ["--version"]);
+        Assert(help.Version == noArgs.Version && help.Version == version.Version, "All top-level introspection forms must report the same version.");
+        Assert(noArgs.Output == help.Output, "No arguments must produce byte-for-byte identical stdout to standalone --help.");
+    }
+    finally
+    {
+        Directory.SetCurrentDirectory(previousDirectory);
+    }
 });
 
 JsonDocument ReadCommandHelp(string command)

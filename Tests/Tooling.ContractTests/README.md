@@ -7,6 +7,14 @@ handling. It creates isolated temporary fixtures and retains their paths in the
 JSON result for investigation. It never starts generated services or builds the
 generated application.
 
+Top-level introspection (no arguments, standalone `--help`, and standalone
+`--version`) returns exit 0, exactly one newline-terminated JSON line on stdout
+with `success: true` and the same nonempty version string, and empty stderr.
+No arguments produce identical stdout to standalone help, whose `commands`
+array lists `new`, `validate`, `--help`, and `--version` in that order. Each
+invocation preserves the contents of an owned working directory and makes no
+write or publication calls through the filesystem seam.
+
 Offline byte-boundary checks cover both default portable `validate` and explicit
 `validate --profile small-api` with a local host-and-API configuration. A valid
 configuration with a leading UTF-8 BOM and trailing JSON whitespace is accepted
