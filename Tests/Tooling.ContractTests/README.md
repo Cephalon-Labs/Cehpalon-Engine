@@ -7,13 +7,17 @@ handling. It creates isolated temporary fixtures and retains their paths in the
 JSON result for investigation. It never starts generated services or builds the
 generated application.
 
-Offline `validate` byte-boundary checks accept a leading UTF-8 BOM and accept a
-valid configuration padded with JSON whitespace to exactly
-`CompositionCompiler.MaximumConfigurationBytes`, including the BOM. One byte
-over that limit returns `config.size`; malformed UTF-8 returns `config.encoding`.
-Success returns exit 0 with one JSON line on stdout and empty stderr. Both
-rejections return exit 2 with one JSON line on stderr and empty stdout, without
-echoing fixture paths or data. Validation leaves the fixtures unchanged.
+Offline byte-boundary checks cover both default portable `validate` and explicit
+`validate --profile small-api` with a local host-and-API configuration. A valid
+configuration with a leading UTF-8 BOM and trailing JSON whitespace is accepted
+at exactly `CompositionCompiler.MaximumConfigurationBytes`, including the BOM.
+One byte over that limit returns `config.size`; malformed UTF-8 returns
+`config.encoding`. The Small API malformed fixture passes validation after
+replacement decoding, so the rejection specifically checks strict decoding.
+Success returns exit 0 with one JSON line on stdout identifying the profile and
+empty stderr. Both rejections return exit 2 with one JSON line on stderr and
+empty stdout, without echoing fixture paths or data. Validation preserves input
+bytes and creates no output files or directories.
 
 The fixed scaffold contains nine files. An internal filesystem interface wraps
 the production physical writer/mover to exercise a failure before and after each

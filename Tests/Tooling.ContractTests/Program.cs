@@ -1043,19 +1043,20 @@ Check("oversize-config-rejected-without-content-disclosure", () =>
 
 const string configByteFixturePath = "config-byte-path-fixture.json";
 const string configByteFixtureValue = "config-byte-data-fixture";
-const string configByteFixtureJson = $$"""
-    {
-      "Unrelated": "{{configByteFixtureValue}}é",
-      "Cehpalon": {
-        "SchemaVersion": 1, "Architecture": "Modular", "Topology": "SingleProcess", "Pattern": "RequestReply",
-        "Modules": { "app": { "Enabled": true } }
-      }
-    }
-    """;
+const string portableConfigByteModules = "\"app\": { \"Enabled\": true }";
+const string smallApiConfigByteModules = "\"host\": { \"Enabled\": true }, \"api\": { \"Enabled\": true }";
 
-byte[] ConfigByteFixture(bool bom = false, int? length = null)
+byte[] ConfigByteFixture(bool bom = false, int? length = null, string modules = portableConfigByteModules)
 {
-    var json = Encoding.UTF8.GetBytes(configByteFixtureJson);
+    var json = Encoding.UTF8.GetBytes($$"""
+        {
+          "Unrelated": "{{configByteFixtureValue}}é",
+          "Cehpalon": {
+            "SchemaVersion": 1, "Architecture": "Modular", "Topology": "SingleProcess", "Pattern": "RequestReply",
+            "Modules": { {{modules}} }
+          }
+        }
+        """);
     byte[] bytes = bom ? [0xEF, 0xBB, 0xBF, .. json] : json;
     if (length is not int byteLength) return bytes;
 
@@ -1065,17 +1066,41 @@ byte[] ConfigByteFixture(bool bom = false, int? length = null)
     return padded;
 }
 
-CliResult ValidateConfigByteFixture(byte[] bytes)
+byte[] MalformedConfigByteFixture(string modules = portableConfigByteModules)
+{
+    var bytes = ConfigByteFixture(modules: modules);
+    var index = bytes.AsSpan().IndexOf("é"u8);
+    Assert(index >= 0, "Expected a multibyte fixture value.");
+    // Break the UTF-8 sequence in a string where replacement decoding would still leave valid JSON.
+    bytes[index + 1] = (byte)'(';
+    return bytes;
+}
+
+CliResult ValidateConfigByteFixture(byte[] bytes, string? profile = null)
 {
     var parent = Scope();
     var path = Path.Combine(parent, configByteFixturePath);
     File.WriteAllBytes(path, bytes);
     Assert(new FileInfo(path).Length == bytes.Length, "Configuration fixture byte length did not match.");
 
-    var result = Run("validate", "--config", path);
+    var result = profile is null
+        ? Run("validate", "--config", path)
+        : Run("validate", "--profile", profile, "--config", path);
     Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([path]) && File.ReadAllBytes(path).SequenceEqual(bytes),
         "Validation must leave only the unchanged input file.");
     return result;
+}
+
+void AssertConfigByteSuccess(CliResult result, string profile)
+{
+    Assert(result.Code == 0 && result.Error.Length == 0, "Expected successful validation with empty stderr.");
+    Assert(result.Output.EndsWith(Environment.NewLine, StringComparison.Ordinal)
+        && !result.Output[..^Environment.NewLine.Length].Contains('\n'), "Expected one JSON line on stdout.");
+    using var json = JsonDocument.Parse(result.Output);
+    Assert(json.RootElement.GetProperty("success").GetBoolean()
+        && json.RootElement.GetProperty("status").GetString() == "passed"
+        && json.RootElement.GetProperty("profile").GetString() == profile
+        && json.RootElement.GetProperty("schemaVersion").GetInt32() == 1, $"Expected a successful {profile} validation result.");
 }
 
 void AssertConfigByteDiagnostic(CliResult result, string code, string message)
@@ -1095,14 +1120,7 @@ foreach (var fixture in new (string Name, int? Length)[]
     Check(fixture.Name, () =>
     {
         var result = ValidateConfigByteFixture(ConfigByteFixture(bom: true, length: fixture.Length));
-        Assert(result.Code == 0 && result.Error.Length == 0, "Expected successful validation with empty stderr.");
-        Assert(result.Output.EndsWith(Environment.NewLine, StringComparison.Ordinal)
-            && !result.Output[..^Environment.NewLine.Length].Contains('\n'), "Expected one JSON line on stdout.");
-        using var json = JsonDocument.Parse(result.Output);
-        Assert(json.RootElement.GetProperty("success").GetBoolean()
-            && json.RootElement.GetProperty("status").GetString() == "passed"
-            && json.RootElement.GetProperty("profile").GetString() == "portable-request-reply"
-            && json.RootElement.GetProperty("schemaVersion").GetInt32() == 1, "Expected a successful portable validation result.");
+        AssertConfigByteSuccess(result, "portable-request-reply");
     });
 }
 
@@ -1115,12 +1133,29 @@ Check("validate-rejects-one-byte-over-config-limit-including-bom", () =>
 
 Check("invalid-utf8-config-is-rejected-without-modification", () =>
 {
-    var bytes = ConfigByteFixture();
-    var index = bytes.AsSpan().IndexOf("é"u8);
-    Assert(index >= 0, "Expected a multibyte fixture value.");
-    // Break the UTF-8 sequence in a string where replacement decoding would still leave valid JSON.
-    bytes[index + 1] = (byte)'(';
+    var bytes = MalformedConfigByteFixture();
     AssertConfigByteDiagnostic(ValidateConfigByteFixture(bytes), "config.encoding", "Configuration must be valid UTF-8.");
+});
+
+Check("small-api-validate-accepts-exact-config-byte-limit-including-bom", () =>
+{
+    var bytes = ConfigByteFixture(bom: true, length: CompositionCompiler.MaximumConfigurationBytes, modules: smallApiConfigByteModules);
+    AssertConfigByteSuccess(ValidateConfigByteFixture(bytes, "small-api"), "small-api");
+});
+
+Check("small-api-validate-rejects-one-byte-over-config-limit-including-bom", () =>
+{
+    var bytes = ConfigByteFixture(bom: true, length: CompositionCompiler.MaximumConfigurationBytes + 1, modules: smallApiConfigByteModules);
+    AssertConfigByteDiagnostic(ValidateConfigByteFixture(bytes, "small-api"), "config.size", "Configuration exceeds the supported UTF-8 byte limit.");
+});
+
+Check("small-api-validate-rejects-malformed-utf8-without-modification", () =>
+{
+    var bytes = MalformedConfigByteFixture(smallApiConfigByteModules);
+    // Prove a permissive decoder would leave a configuration that passes Small API validation.
+    var replacementDecoded = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(bytes));
+    AssertConfigByteSuccess(ValidateConfigByteFixture(replacementDecoded, "small-api"), "small-api");
+    AssertConfigByteDiagnostic(ValidateConfigByteFixture(bytes, "small-api"), "config.encoding", "Configuration must be valid UTF-8.");
 });
 
 string[] SmallArguments(string target) => [.. NewArguments(target), "--profile", "small-api"];
