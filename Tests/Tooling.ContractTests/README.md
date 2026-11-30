@@ -62,5 +62,9 @@ outer runner directory, preserving allowed `.local` output on hosted runners.
 
 The Small API subset adds exact fourteen-file generation/determinism, pure validation
 of four profile configurations, unsupported capability rejection, all twenty-eight
-before/after file-write fault positions and a publication collision. Real HTTPS,
-JWT and tenant checks run in the separate generated-consumer Samples verifier.
+before/after file-write fault positions, a publication collision, and an injected
+I/O failure at the publish move after all fourteen files are staged. That failure
+must return exit 3 with empty stdout and the fixed `path.io` line on stderr, leave
+no target or staging residue, and preserve a neighboring sentinel byte-for-byte.
+A normal retry to the same target must publish the staged file set and bytes.
+Real HTTPS, JWT and tenant checks run in the separate generated-consumer Samples verifier.
