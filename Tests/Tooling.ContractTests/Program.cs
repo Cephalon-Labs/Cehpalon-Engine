@@ -1183,6 +1183,25 @@ Check("small-api-validate-rejects-malformed-utf8-without-modification", () =>
     AssertConfigByteDiagnostic(ValidateConfigByteFixture(bytes, "small-api"), "config.encoding", "Configuration must be valid UTF-8.");
 });
 
+Check("small-api-validate-reports-plan-with-explicitly-disabled-worker", () =>
+{
+    var bytes = ConfigByteFixture(modules: """
+        "graphql": { "Enabled": true },
+        "api": { "Enabled": true },
+        "worker": { "Enabled": false }
+        """);
+    var result = ValidateConfigByteFixture(bytes, "small-api");
+    Assert(result.Code == 0 && result.Error.Length == 0, "Expected Small API validation to exit 0 with empty stderr.");
+    using var json = JsonDocument.Parse(result.Output);
+    var plan = json.RootElement;
+    Assert(plan.GetProperty("activationOrder").EnumerateArray().Select(module => module.GetString()).SequenceEqual(["host", "api", "graphql"]),
+        "Expected only host, API and GraphQL in that activation order.");
+    var worker = plan.GetProperty("modules").EnumerateArray().Single(module => module.GetProperty("id").GetString() == "worker");
+    Assert(worker.GetProperty("isEnabled").ValueKind == JsonValueKind.False
+        && worker.GetProperty("reason").GetString() == "explicit Enabled:false",
+        "Expected the Worker decision to report explicit disablement.");
+});
+
 string[] SmallArguments(string target) => [.. NewArguments(target), "--profile", "small-api"];
 string[] smallFiles = ["Catalog.cs", "Consumer.csproj", "ContractExport.cs", "FixtureHost.cs", "NuGet.Config", "Program.cs", "README.md", "SelfTest.cs",
     "appsettings.graphql-only.json", "appsettings.graphql.json", "appsettings.json", "appsettings.off.json", "engine-source.json", "global.json"];
