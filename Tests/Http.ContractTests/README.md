@@ -4,6 +4,8 @@ Executable tests use `DefaultHttpContext` with a fixture authenticated principal
 
 Separate in-process tests connect the same typed binding to `OperationDeadline` and a real Core-registered handler through `ITransportOperationDispatcher`. Once the handler is waiting asynchronously on its linked token, the test fires a manual deadline timer and holds async disposal open. The handler observes expiry without aborting the request, and HTTP writes a redacted `504` problem (`operation.deadline_exceeded`) only after disposal. A separate control cancels `RequestAborted` without firing the timer; it joins cleanup and propagates cancellation with the original caller token, without writing a response. The wall-clock watchdog only fails a hung test.
 
+A third in-process case wraps registered dispatch in a shared one-slot `OperationConcurrencyBudget` under the opt-in deadline. After manual expiry reaches the first handler's disposal barrier, a second typed request receives the redacted `503` (`operation.capacity_exceeded`) without creating another handler. Releasing disposal allows the first request to finish with the redacted `504`. A fresh typed request through the same budget and deadline policy then succeeds with a new handler and a distinct, uncancelled linked token.
+
 This is portable adapter evidence, not a hard timeout or JWT, tenant-provider, network abort, or deployment qualification. Small API consumer tests own real authenticated network invocation and cross-tenant business effects.
 
 Run with the repository's pinned SDK:
