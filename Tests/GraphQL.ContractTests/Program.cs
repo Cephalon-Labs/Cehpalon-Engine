@@ -50,14 +50,15 @@ application.MapCehpalonGraphQL();
 application.MapPost("/budget", (HttpContext http) => OperationHttpAdapter.ExecuteAsync(http, budgetBinding));
 await application.StartAsync();
 var url = application.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
-using var client = new HttpClient { BaseAddress = new Uri(url) };
-async Task<(int Status,string Body)> Post(string body, bool anonymous = false, bool unknownLength = false)
+using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(url) };
+async Task<(int Status,string Body)> Post(string body, bool anonymous = false, bool unknownLength = false,
+    CancellationToken cancellationToken = default)
 {
     using var request = new HttpRequestMessage(HttpMethod.Post,"/graphql");
     if (anonymous) request.Headers.Add("X-Test-Anonymous","true");
     request.Content = unknownLength ? new UnknownLengthContent(body) : new StringContent(body,Encoding.UTF8,"application/json");
-    using var response = await client.SendAsync(request);
-    return ((int)response.StatusCode,await response.Content.ReadAsStringAsync());
+    using var response = await client.SendAsync(request, cancellationToken);
+    return ((int)response.StatusCode,await response.Content.ReadAsStringAsync(cancellationToken));
 }
 string Envelope(string query, object? variables = null) => JsonSerializer.Serialize(new { query, variables });
 string Query(int id=1,string tenant="A") => Envelope("query($input:RequestInput!){catalogItem(input:$input){tenant id label}}",new { input=new { tenant,id } });
@@ -132,6 +133,52 @@ await Check("http-and-graphql-share-actual-budget-and-admit-after-release", asyn
     }
     var recovered = await Post(Envelope(query)).WaitAsync(deadline.Token);
     Assert(recovered.Status == 200 && !recovered.Body.Contains("errors") && fixture.BudgetFactories == 2, recovered.Body);
+});
+await Check("graphql-sibling-aliases-share-actual-one-slot-budget", async () =>
+{
+    var fixture = (Fixture)application.Services.GetRequiredService<ITransportOperationDispatcher>();
+    var factoriesBefore = fixture.BudgetFactories;
+    const int leftId = Fixture.LeftSiblingId, rightId = Fixture.RightSiblingId;
+    var query = $$"""
+        {
+          left: budgetedItem(input:{tenant:"A",id:{{leftId}}}){id}
+          right: budgetedItem(input:{tenant:"A",id:{{rightId}}}){id}
+        }
+        """;
+    using var caller = new CancellationTokenSource();
+    var pending = Post(Envelope(query), cancellationToken: caller.Token);
+    int admittedId, rejectedId;
+    (int Status, string Body) response;
+    try
+    {
+        await Task.WhenAll(fixture.SiblingBudgetEntered.Task, fixture.SiblingBudgetRejected.Task)
+            .WaitAsync(Fixture.SiblingBudgetWatchdog);
+        admittedId = await fixture.SiblingBudgetEntered.Task;
+        rejectedId = await fixture.SiblingBudgetRejected.Task;
+        Assert((admittedId == leftId && rejectedId == rightId) || (admittedId == rightId && rejectedId == leftId),
+            $"Expected distinct alias inputs at admission and rejection; got {admittedId} and {rejectedId}.");
+        Assert(fixture.BudgetFactories - factoriesBefore == 1 && fixture.ActiveBudgetOperations == 1 && !pending.IsCompleted,
+            "Rejection must leave the admitted handler holding the only slot without constructing a second handler.");
+    }
+    finally
+    {
+        fixture.SiblingBudgetRelease.TrySetResult();
+        caller.CancelAfter(Fixture.SiblingBudgetWatchdog);
+        response = await pending;
+    }
+
+    var admittedAlias = admittedId == leftId ? "left" : "right";
+    var rejectedAlias = rejectedId == leftId ? "left" : "right";
+    using var document = JsonDocument.Parse(response.Body);
+    var data = document.RootElement.GetProperty("data");
+    var error = document.RootElement.GetProperty("errors").EnumerateArray().Single();
+    Assert(response.Status == 200 && data.GetProperty(admittedAlias).GetProperty("id").GetInt32() == admittedId
+        && data.GetProperty(rejectedAlias).ValueKind == JsonValueKind.Null, response.Body);
+    Assert(error.GetProperty("path").EnumerateArray().Single().GetString() == rejectedAlias
+        && error.GetProperty("extensions").GetProperty("code").GetString() == OperationConcurrencyBudget.CapacityExceededCode
+        && error.GetProperty("message").GetString() == "Operation capacity is temporarily unavailable.", response.Body);
+    Assert(fixture.BudgetFactories - factoriesBefore == 1 && fixture.ActiveBudgetOperations == 0,
+        "The single admitted handler must return the slot on completion.");
 });
 await Check("audit-read-timeout-is-a-redacted-graphql-field-error", async () =>
 {
@@ -371,15 +418,23 @@ public sealed class Fixture : ITransportOperationDispatcher
 {
     private readonly OperationConcurrencyBudget budget = new(1);
     private readonly OperationDispatcher dispatcher;
+    private int budgetFactories;
+    public int BudgetFactories => Volatile.Read(ref budgetFactories);
+    public int ActiveBudgetOperations => budget.GetSnapshot().ActiveOperations;
     public TaskCompletionSource BudgetEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource BudgetRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public int BudgetFactories { get; private set; }
+
+    public const int LeftSiblingId = 11, RightSiblingId = 12;
+    public static readonly TimeSpan SiblingBudgetWatchdog = TimeSpan.FromSeconds(15);
+    public TaskCompletionSource<int> SiblingBudgetEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<int> SiblingBudgetRejected { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource SiblingBudgetRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public Fixture()
     {
         dispatcher = new(new OperationRegistryBuilder().Register<Request, Response>("catalog.budget", () =>
         {
-            BudgetFactories++;
+            Interlocked.Increment(ref budgetFactories);
             return new BudgetedOperation(this);
         }).Build());
     }
@@ -393,6 +448,11 @@ public sealed class Fixture : ITransportOperationDispatcher
                 fixture.BudgetEntered.TrySetResult();
                 await fixture.BudgetRelease.Task.WaitAsync(token);
             }
+            else if (request.Id is LeftSiblingId or RightSiblingId)
+            {
+                fixture.SiblingBudgetEntered.TrySetResult(request.Id);
+                await fixture.SiblingBudgetRelease.Task.WaitAsync(SiblingBudgetWatchdog, token);
+            }
             return OperationResult<Response>.Success(new(request.Tenant, request.Id, "budgeted"));
         }
     }
@@ -403,8 +463,15 @@ public sealed class Fixture : ITransportOperationDispatcher
     public async ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest,TResponse>(HttpContext httpContext,string operationId,TRequest request,OperationContext operationContext,CancellationToken cancellationToken)
     {
         if (operationId == "catalog.budget")
-            return await budget.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request,
+        {
+            var result = await budget.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request,
                 operationContext, cancellationToken);
+            // Signal only after the shared budget itself has rejected this alias.
+            if (request is Request { Id: LeftSiblingId or RightSiblingId } sibling
+                && !result.IsSuccess && result.Error.Code == OperationConcurrencyBudget.CapacityExceededCode)
+                SiblingBudgetRejected.TrySetResult(sibling.Id);
+            return result;
+        }
         Interlocked.Increment(ref Calls);LastOperation=operationId;CorrelationLength=operationContext.CorrelationId.Length;
         var input=(Request)(object)request!;
         if(input.Tenant=="B") return OperationResult<TResponse>.Failure(new("access.denied","tenant B secret"));
