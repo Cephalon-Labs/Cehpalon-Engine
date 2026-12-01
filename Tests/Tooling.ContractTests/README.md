@@ -33,6 +33,13 @@ activation order `host`, `api`, `graphql`. The `modules` array retains the
 `worker` decision with `isEnabled: false` and reason `explicit Enabled:false`.
 Validation leaves the input bytes unchanged and creates no artifacts.
 
+When `Modules` explicitly enables only `graphql`, offline
+`validate --profile small-api` exits 0 and reports exactly `host`, then
+`graphql`, with no other enabled modules. Adding only `"host": { "Enabled": false }`
+rejects the required dependency: exit 2 with `config.invalid` and a nested
+`PLAN_FORBIDDEN` diagnostic on stderr, and no plan on stdout. Both runs leave
+only the byte-identical input file in their owned fixture directories.
+
 The fixed scaffold contains nine files. An internal filesystem interface wraps
 the production physical writer/mover to exercise a failure before and after each
 file write, a failed publication, and a destination created by another writer
