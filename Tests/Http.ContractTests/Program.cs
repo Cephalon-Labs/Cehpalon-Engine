@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -248,6 +249,69 @@ await Check("unexpected-fault-is-safe-internal-error", async () =>
     var context = Context(probe: new Probe { Fault = new InvalidOperationException("private infrastructure detail") });
     await OperationHttpAdapter.ExecuteAsync(context, binding);
     Assert(context.Response.StatusCode == 500 && Body(context).Contains("internal.error") && !Body(context).Contains("private"));
+});
+await Check("registered-cleanup-fault-is-observed-before-http-problem", async () =>
+{
+    var watchdog = TimeSpan.FromSeconds(15);
+    const string successLabel = "unpublished handler success";
+    const string faultDetail = "private registered cleanup fault";
+    var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseDisposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var completions = new ConcurrentQueue<(int Order, OperationDispatchCompletion Record)>();
+    var factoryCalls = 0;
+    var disposalAttempts = 0;
+    var order = 0;
+    var faultOrder = 0;
+    var firstWriteOrder = 0;
+
+    var registry = new OperationRegistryBuilder().Register<Input, Output>(binding.OperationId, () =>
+    {
+        Interlocked.Increment(ref factoryCalls);
+        return new CleanupFaultHandler(successLabel, async () =>
+        {
+            Interlocked.Increment(ref disposalAttempts);
+            disposing.TrySetResult();
+            await releaseDisposal.Task.WaitAsync(watchdog);
+            faultOrder = Interlocked.Increment(ref order);
+            throw new InvalidOperationException(faultDetail);
+        });
+    }).Build();
+    var dispatcher = new OperationDispatcher(registry,
+        record => completions.Enqueue((Interlocked.Increment(ref order), record)));
+    using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(
+        new CoreDispatchBridge(dispatcher)).BuildServiceProvider();
+    var context = Context();
+    context.RequestServices = services;
+    using var requestBody = context.Request.Body;
+    using var originalResponseBody = context.Response.Body;
+    using var responseBody = new ResponseWriteProbe(() =>
+        Interlocked.CompareExchange(ref firstWriteOrder, Interlocked.Increment(ref order), 0));
+    context.Response.Body = responseBody;
+
+    var execution = OperationHttpAdapter.ExecuteAsync(context, binding);
+    try
+    {
+        await disposing.Task.WaitAsync(watchdog);
+        Assert(completions.IsEmpty, "No completion may be observed while disposal is held.");
+        Assert(!execution.IsCompleted && context.Response.ContentType is null &&
+            responseBody.WriteAttempts == 0 && responseBody.Length == 0,
+            "HTTP must not respond or attempt a body write while disposal is held.");
+    }
+    finally
+    {
+        releaseDisposal.TrySetResult();
+        await execution.WaitAsync(watchdog);
+    }
+
+    Assert(factoryCalls == 1 && disposalAttempts == 1, "Expected one factory call and one disposal attempt.");
+    var observed = completions.ToArray();
+    Assert(observed.Length == 1 && observed[0].Record.Outcome == OperationDispatchOutcome.Fault,
+        "Expected exactly one Fault completion from registered dispatch.");
+    Assert(faultOrder > 0 && faultOrder < observed[0].Order && observed[0].Order < firstWriteOrder,
+        "The disposal fault must precede completion observation, which must precede the first body write.");
+    AssertProblem(context, StatusCodes.Status500InternalServerError, "internal.error", "An internal error occurred.");
+    var body = Body(context);
+    Assert(!body.Contains(successLabel, StringComparison.Ordinal) && !body.Contains(faultDetail, StringComparison.Ordinal), body);
 });
 await Check("trusted-validator-fault-is-not-client-validation-error", async () =>
 {
@@ -717,15 +781,32 @@ sealed class LateSuccessDispatcher : ITransportOperationDispatcher
     public void Release() => completion.TrySetResult(OperationResult<Output>.Success(new Output("late success")));
 }
 
-sealed class ResponseWriteProbe : MemoryStream
+sealed class ResponseWriteProbe(Action? onWrite = null) : MemoryStream
 {
-    public int WriteAttempts { get; private set; }
+    private int writeAttempts;
+    public int WriteAttempts => Volatile.Read(ref writeAttempts);
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        WriteAttempts++;
+        Interlocked.Increment(ref writeAttempts);
+        onWrite?.Invoke();
         return base.WriteAsync(buffer, cancellationToken);
     }
+}
+
+sealed class CoreDispatchBridge(OperationDispatcher dispatcher) : ITransportOperationDispatcher
+{
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
+        => dispatcher.DispatchAsync<TRequest, TResponse>(operationId, request, operationContext, cancellationToken);
+}
+
+sealed class CleanupFaultHandler(string successLabel, Func<ValueTask> dispose) : IOperationHandler<Input, Output>, IAsyncDisposable
+{
+    public ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+        => ValueTask.FromResult(OperationResult<Output>.Success(new Output(successLabel)));
+
+    public ValueTask DisposeAsync() => dispose();
 }
 
 sealed class DeadlineBridge(OperationDispatcher dispatcher, OperationDeadline deadline, OperationConcurrencyBudget? budget) : ITransportOperationDispatcher
