@@ -91,13 +91,14 @@ void AssertNoPublish(string parent, string target)
     Assert(!Directory.EnumerateFileSystemEntries(parent).Any(), "A rejected request left owned files or staging directories.");
 }
 
-string CreateSourceFixture(string parent)
+string CreateSourceFixture(string parent, bool includeSmallApi = false)
 {
     var root = Path.Combine(parent, "Cehpalon-Engine");
     Directory.CreateDirectory(Path.Combine(root, ".git"));
     Directory.CreateDirectory(Path.Combine(parent, "Cehpalon-Engine-Docs", ".git"));
     Directory.CreateDirectory(Path.Combine(parent, "Cehpalon-Engine-Samples", ".git"));
-    foreach (var relative in sourcePaths)
+    var requiredPaths = includeSmallApi ? sourcePaths.Concat(SmallApiTemplateFiles.SourcePaths) : sourcePaths;
+    foreach (var relative in requiredPaths)
     {
         var target = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
@@ -1277,6 +1278,45 @@ Check("small-api-release-candidate-jwt-policy-rejected-before-output", () =>
     var result = Run([.. NewArguments(target, root: source), "--profile", "small-api"]);
     Assert(result.Code == 3 && !Directory.Exists(target));
     SameSnapshot(before, parent);
+});
+
+Check("scaffold-validates-package-pins-for-selected-profile", () =>
+{
+    var source = CreateSourceFixture(Scope(), includeSmallApi: true);
+    var smallTarget = Path.Combine(Scope(), "consumer");
+    var small = Run([.. NewArguments(smallTarget, root: source), "--profile", "small-api"]);
+    Assert(small.Code == 0 && small.Error.Length == 0, "Unchanged Small API source fixture must scaffold successfully: " + small.Error);
+    Assert(Snapshot(smallTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(smallFiles.Order(StringComparer.Ordinal)),
+        "Expected a complete Small API scaffold from the unchanged fixture.");
+
+    var hotChocolatePin = """<PackageVersion Include="HotChocolate.AspNetCore" Version="[16.7.1]" />"""u8;
+    var policy = Path.Combine(source, "Directory.Packages.props");
+    var original = File.ReadAllBytes(policy);
+    var index = original.AsSpan().IndexOf(hotChocolatePin);
+    Assert(index >= 0 && index == original.AsSpan().LastIndexOf(hotChocolatePin),
+        "Expected one copy of the supported HotChocolate.AspNetCore pin in the fixture.");
+    var end = index + hotChocolatePin.Length;
+    byte[] modified = [.. original.AsSpan(0, end), .. hotChocolatePin, .. original.AsSpan(end)];
+    File.WriteAllBytes(policy, modified);
+    var modifiedHash = Convert.ToHexStringLower(SHA256.HashData(modified));
+
+    var rejectedParent = Scope();
+    var rejectedTarget = Path.Combine(rejectedParent, "consumer");
+    var rejected = Run([.. NewArguments(rejectedTarget, root: source), "--profile", "small-api"]);
+    Assert(rejected.Code == 3 && rejected.Output.Length == 0, "Duplicate Small API package pin must return exit 3 with empty stdout.");
+    Assert(rejected.Error == """{"success":false,"code":"source.packages","message":"Engine package policy does not match the supported Small API profile."}""" + Environment.NewLine,
+        "Expected one structured source.packages error on stderr.");
+    AssertNoPublish(rejectedParent, rejectedTarget);
+
+    var portableTarget = Path.Combine(Scope(), "consumer");
+    var portable = Run([.. NewArguments(portableTarget, root: source), "--profile", "portable-request-reply"]);
+    Assert(portable.Code == 0 && portable.Error.Length == 0, "Portable scaffold must accept the same modified source fixture: " + portable.Error);
+    Assert(Snapshot(portableTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(expectedFiles.Order(StringComparer.Ordinal)),
+        "Expected the complete portable scaffold, including its project.");
+    using var manifest = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(portableTarget, "engine-source.json")));
+    var observedPolicy = manifest.RootElement.GetProperty("inputs").EnumerateArray()
+        .Single(input => input.GetProperty("path").GetString() == "Directory.Packages.props");
+    Assert(observedPolicy.GetProperty("sha256").GetString() == modifiedHash, "Portable scaffold must record the modified policy bytes.");
 });
 
 Check("small-api-exact-files-determinism-and-profile-specific-validation", () =>
