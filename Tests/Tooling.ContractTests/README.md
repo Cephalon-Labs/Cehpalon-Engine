@@ -95,6 +95,15 @@ leaving no destination or staging residue. Restoring the original catalog bytes
 lets Small API publish its exact fourteen files to the same destination. The
 check does not build either generated project or use package feeds.
 
+`scaffold-preserves-sdk-and-nuget-policy-bytes` changes only formatting in
+`global.json` and `NuGet.Config` in a complete, owned source fixture: CRLF and
+different indentation in both files, plus a harmless XML comment in `NuGet.Config`.
+The SDK pin and sole package feed stay unchanged. `new` exits 0 for each profile
+in a fresh destination, copies both policy files byte-for-byte, and leaves the
+fixture's policy bytes unchanged after each run. This checks preservation, not
+repeatability or invalid-policy rejection, without restoring or building either
+generated project or accessing package feeds.
+
 The Small API subset adds exact fourteen-file generation/determinism, pure validation
 of four profile configurations, unsupported capability rejection, all twenty-eight
 before/after file-write fault positions, a publication collision, and an injected
