@@ -397,6 +397,52 @@ await Check("caller-abort-through-operation-deadline-propagates-original-token-w
     CheckCooperativeDeadlineAsync(expire: false));
 await Check("operation-deadline-keeps-http-capacity-until-cleanup-and-allows-a-fresh-request", () =>
     CheckCooperativeDeadlineAsync(expire: true, useBudget: true));
+await Check("operation-deadline-during-http-cleanup-preserves-success", async () =>
+{
+    var watchdog = TimeSpan.FromSeconds(15);
+    using var caller = new CancellationTokenSource();
+    var clock = new ManualDeadlineClock();
+    var deadline = new OperationDeadline(TimeSpan.FromMinutes(1), clock);
+    var handler = new GatedSuccessHandler(watchdog);
+    var registry = new OperationRegistryBuilder()
+        .Register<Input, Output>(binding.OperationId, () => handler).Build();
+    using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(
+        new DeadlineBridge(new OperationDispatcher(registry), deadline, budget: null)).BuildServiceProvider();
+
+    var context = Context();
+    context.RequestServices = services;
+    context.RequestAborted = caller.Token;
+    using var requestBody = context.Request.Body;
+    using var originalResponseBody = context.Response.Body;
+    using var responseBody = new CleanupCheckedResponse(() => handler.Disposals == 1);
+    context.Response.Body = responseBody;
+
+    var execution = OperationHttpAdapter.ExecuteAsync(context, binding);
+    try
+    {
+        // Core only enters disposal after the handler has returned its typed success.
+        var linked = await handler.Disposing.Task.WaitAsync(watchdog);
+        Assert(linked.CanBeCanceled && linked != context.RequestAborted && !linked.IsCancellationRequested,
+            "Disposal must start with a live linked operation token.");
+        clock.Expire();
+        Assert(linked.IsCancellationRequested, "The private timer must cancel the linked operation token during disposal.");
+        Assert(context.RequestAborted == caller.Token && !context.RequestAborted.IsCancellationRequested,
+            "Private expiry must leave the original HTTP request-abort token live.");
+        Assert(handler.Disposals == 0 && !execution.IsCompleted && context.Response.ContentType is null &&
+            responseBody.WriteAttempts == 0 && responseBody.Length == 0,
+            "The adapter must not finish, set a content type, or attempt to write a response while disposal is held.");
+    }
+    finally
+    {
+        handler.ReleaseDisposal.TrySetResult();
+        await execution.WaitAsync(watchdog);
+    }
+
+    Assert(handler.Disposals == 1, "Exactly one owned handler disposal must complete.");
+    Assert(context.Response.StatusCode == StatusCodes.Status200OK &&
+        context.Response.ContentType == "application/json; charset=utf-8" && Body(context) == "{\"label\":\"success before expiry\"}",
+        $"Expected the original success, got {context.Response.StatusCode}: {Body(context)}");
+});
 
 async Task CheckCooperativeDeadlineAsync(bool expire, bool useBudget = false)
 {
@@ -740,10 +786,36 @@ sealed class CooperativeDeadlineProbe
     }
 }
 
+sealed class GatedSuccessHandler(TimeSpan watchdog) : IOperationHandler<Input, Output>, IAsyncDisposable
+{
+    private CancellationToken operationToken;
+    private int disposals;
+    public TaskCompletionSource<CancellationToken> Disposing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseDisposal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public int Disposals => Volatile.Read(ref disposals);
+
+    public ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+    {
+        operationToken = cancellationToken;
+        return ValueTask.FromResult(OperationResult<Output>.Success(new Output("success before expiry")));
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Disposing.SetResult(operationToken);
+        await ReleaseDisposal.Task.WaitAsync(watchdog);
+        Interlocked.Increment(ref disposals);
+    }
+}
+
 sealed class CleanupCheckedResponse(Func<bool> cleanupComplete) : MemoryStream
 {
+    private int writeAttempts;
+    public int WriteAttempts => Volatile.Read(ref writeAttempts);
+
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        Interlocked.Increment(ref writeAttempts);
         if (!cleanupComplete()) throw new InvalidOperationException("Response write before owned handler disposal.");
         return base.WriteAsync(buffer, cancellationToken);
     }

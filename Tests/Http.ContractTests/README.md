@@ -8,6 +8,8 @@ Separate in-process tests connect the same typed binding to `OperationDeadline` 
 
 A third in-process case wraps registered dispatch in a shared one-slot `OperationConcurrencyBudget` under the opt-in deadline. After manual expiry reaches the first handler's disposal barrier, a second typed request receives the redacted `503` (`operation.capacity_exceeded`) without creating another handler. Releasing disposal allows the first request to finish with the redacted `504`. A fresh typed request through the same budget and deadline policy then succeeds with a new handler and a distinct, uncancelled linked token.
 
+`operation-deadline-during-http-cleanup-preserves-success` instead returns a typed success before entering gated `DisposeAsync`. Firing only the private timer during disposal cancels the linked operation token, not `RequestAborted`. The adapter remains pending without setting a content type or attempting a body write. Once disposal is released and completes exactly once, HTTP returns `200` with the original JSON payload, not a deadline problem.
+
 This is portable adapter evidence, not a hard timeout or JWT, tenant-provider, network abort, or deployment qualification. Small API consumer tests own real authenticated network invocation and cross-tenant business effects.
 
 Run with the repository's pinned SDK:
