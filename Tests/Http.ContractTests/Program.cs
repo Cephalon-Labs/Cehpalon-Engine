@@ -81,6 +81,39 @@ await Check("valid-request-shares-binding-and-server-correlation", async () =>
     Assert(probe.LastOperation == "catalog.get" && probe.LastContext?.CorrelationId == "server-correlation");
     Assert(probe.LastContext!.Metadata.Count == 0 && Body(context) == "{\"label\":\"allowed\"}");
 });
+await Check("host-correlation-identifier-preserves-valid-and-repairs-invalid", async () =>
+{
+    var atLimit = new string('A', 255) + "z";
+    foreach (var (name, hostId, preserve) in new[]
+    {
+        ("256 characters", atLimit, true),
+        ("257 characters", atLimit + "!", false),
+        ("whitespace", " \t ", false)
+    })
+    {
+        var invocations = new List<(Input Request, string CorrelationId)>();
+        var registry = new OperationRegistryBuilder().Register<Input, Output>(binding.OperationId,
+            () => new HostCorrelationHandler((request, correlationId) => invocations.Add((request, correlationId)))).Build();
+        using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(
+            new CoreDispatchBridge(new OperationDispatcher(registry))).BuildServiceProvider();
+        var context = Context();
+        context.TraceIdentifier = hostId;
+        context.RequestServices = services;
+        using var requestBody = context.Request.Body;
+        using var responseBody = context.Response.Body;
+
+        await OperationHttpAdapter.ExecuteAsync(context, binding);
+
+        Assert(invocations.Count == 1, $"{name}: expected one registered handler invocation, got {invocations.Count}.");
+        var (input, observedId) = invocations[0];
+        Assert(input == new Input("A", 1), $"{name}: the handler did not receive the typed request.");
+        Assert(preserve ? observedId == hostId : Guid.TryParseExact(observedId, "N", out _),
+            $"{name}: the handler should receive {(preserve ? "the original host identifier" : "a GUID in N format")}.");
+        Assert(context.Response.StatusCode == StatusCodes.Status200OK &&
+            context.Response.ContentType == "application/json; charset=utf-8" && Body(context) == "{\"label\":\"host correlation accepted\"}",
+            $"{name}: expected typed HTTP 200 JSON, got {context.Response.StatusCode} {context.Response.ContentType}: {Body(context)}");
+    }
+});
 await Check("validation-fails-before-dispatch-and-redacts-validator-message", async () =>
 {
     var probe = new Probe();
@@ -799,6 +832,15 @@ sealed class CoreDispatchBridge(OperationDispatcher dispatcher) : ITransportOper
     public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
         string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
         => dispatcher.DispatchAsync<TRequest, TResponse>(operationId, request, operationContext, cancellationToken);
+}
+
+sealed class HostCorrelationHandler(Action<Input, string> observe) : IOperationHandler<Input, Output>
+{
+    public ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+    {
+        observe(request, context.CorrelationId);
+        return ValueTask.FromResult(OperationResult<Output>.Success(new Output("host correlation accepted")));
+    }
 }
 
 sealed class CleanupFaultHandler(string successLabel, Func<ValueTask> dispose) : IOperationHandler<Input, Output>, IAsyncDisposable
