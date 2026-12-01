@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -241,6 +242,60 @@ await Check("operation-deadline-is-a-redacted-graphql-field-error", async () =>
         "The operation deadline expired." && !response.Body.Contains("private"), response.Body);
 });
 await application.StopAsync();
+
+await Check("graphql-completion-counts-executed-fields-not-written-selections", async () =>
+{
+    OperationBinding<Request, Response> completionBinding = new("catalog.completion", _ => null);
+    var factoryCalls = 0;
+    var disposals = 0;
+    var completions = new ConcurrentQueue<OperationDispatchCompletion>();
+    var registry = new OperationRegistryBuilder().Register<Request, Response>(completionBinding.OperationId, () =>
+    {
+        Interlocked.Increment(ref factoryCalls);
+        return new CompletionHandler(() => Interlocked.Increment(ref disposals));
+    }).Build();
+    var dispatcher = new OperationDispatcher(registry, completions.Enqueue);
+    var completionCatalog = new GraphQLOperationCatalog.Builder().AddQuery("catalogItem", completionBinding).Build();
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    host.Services.AddSingleton<ITransportOperationDispatcher>(new CoreDispatchBridge(dispatcher));
+    host.Services.AddCehpalonGraphQL(completionCatalog);
+    await using var app = host.Build();
+    app.Use(async (http, next) =>
+    {
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "fixture")], "test-fixture"));
+        await next(http);
+    });
+    app.MapCehpalonGraphQL();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await app.StartAsync(timeout.Token);
+    var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(address) };
+
+    const string query = """
+        query Completion($input: RequestInput!) {
+          merged: catalogItem(input: $input) { id }
+          ...ItemLabel
+          separate: catalogItem(input: $input) { tenant id }
+        }
+        fragment ItemLabel on Query {
+          merged: catalogItem(input: $input) { label }
+        }
+        """;
+    using var content = new StringContent(Envelope(query, new { input = new { tenant = "A", id = 23 } }), Encoding.UTF8, "application/json");
+    using var response = await loopback.PostAsync("/graphql", content, timeout.Token);
+    var body = await response.Content.ReadAsStringAsync(timeout.Token);
+    Assert(response.StatusCode == HttpStatusCode.OK, $"HTTP {(int)response.StatusCode}: {body}");
+    using var actual = JsonDocument.Parse(body);
+    using var expected = JsonDocument.Parse("""{"data":{"merged":{"id":23,"label":"observed-A"},"separate":{"tenant":"A","id":23}}}""");
+    Assert(JsonElement.DeepEquals(actual.RootElement, expected.RootElement), body);
+
+    var (created, disposed, records) = (Volatile.Read(ref factoryCalls), Volatile.Read(ref disposals), completions.ToArray());
+    Assert(created == 2 && disposed == 2, $"Expected two factories and two disposals; got {created} and {disposed}.");
+    Assert(records.Length == 2 && records.All(record => record.Outcome == OperationDispatchOutcome.Success),
+        $"Expected two Success completions; got {records.Length}: [{string.Join(", ", records.Select(record => record.Outcome))}].");
+});
 
 await Check("cooperative-operation-deadline-joins-handler-cleanup-before-graphql-field-error", () =>
     CheckCooperativeDeadlineAsync(DeadlineScenario.ExpireDuringExecution));
@@ -648,6 +703,25 @@ public sealed class Fixture : ITransportOperationDispatcher
         if(input.Id==6) throw new HotChocolate.GraphQLException(HotChocolate.ErrorBuilder.New().SetMessage("secret GraphQL exception").SetExtension("private","secret").Build());
         if(input.Id==5){Entered.TrySetResult();try{await Task.Delay(Timeout.InfiniteTimeSpan,cancellationToken);}catch(OperationCanceledException){Cancelled.TrySetResult();throw;}}
         return OperationResult<TResponse>.Success((TResponse)(object)new Response(input.Tenant,input.Id,"fixture-"+input.Tenant));
+    }
+}
+
+sealed class CoreDispatchBridge(OperationDispatcher dispatcher) : ITransportOperationDispatcher
+{
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken) =>
+        dispatcher.DispatchAsync<TRequest, TResponse>(operationId, request, operationContext, cancellationToken);
+}
+
+sealed class CompletionHandler(Action disposed) : IOperationHandler<Request, Response>, IAsyncDisposable
+{
+    public ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token) =>
+        ValueTask.FromResult(OperationResult<Response>.Success(new(request.Tenant, request.Id, $"observed-{request.Tenant}")));
+
+    public ValueTask DisposeAsync()
+    {
+        disposed();
+        return ValueTask.CompletedTask;
     }
 }
 
