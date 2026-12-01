@@ -64,10 +64,10 @@ current host. A privilege failure is reported as a failed check, not silently
 skipped or counted as path-isolation proof. Test-generated roots are under the
 OS temporary directory or an owned new directory under this checkout's `.local`.
 Negative output-boundary cases request a fresh nonexistent path under the
-three named checkout fixtures and verify refusal without creating it. Each fixture
-copies only the seventeen required source inputs, creates a dummy `.git` marker
-and Docs/Samples sibling directories with dummy `.git` markers; it does not require other repository
-checkouts or claim git-attested provenance. Windows-only extended-path alias
+three named checkout fixtures and verify refusal without creating it. Each boundary
+fixture copies the seventeen portable source inputs and creates dummy `.git` markers
+for Engine, Docs and Samples. It does not require other repository checkouts or
+claim git-attested provenance. Windows-only extended-path alias
 checks supplement cross-host lexical rejection of device namespaces. Actual
 source-checkout and generated compiler proof remains separate.
 The portable scaffold also accepts a required C# input padded with a comment to
@@ -78,6 +78,14 @@ without absolute paths or source text. The fresh destination parent remains empt
 with neither a scaffold nor staging residue.
 An additional regression distinguishes the actual checkout from a same-named
 outer runner directory, preserving allowed `.local` output on hosted runners.
+
+`scaffold-validates-package-pins-for-selected-profile` first generates the full
+Small API scaffold from a complete, unchanged source fixture. Duplicating only
+its valid `HotChocolate.AspNetCore` pin makes `new --profile small-api` return exit
+3 with empty stdout and one structured `source.packages` error on stderr, leaving
+neither a destination nor staging residue. `new --profile portable-request-reply`
+still publishes its own scaffold from the same modified fixture and records the
+modified policy hash. Neither generated project is built by this check.
 
 The Small API subset adds exact fourteen-file generation/determinism, pure validation
 of four profile configurations, unsupported capability rejection, all twenty-eight
