@@ -1348,6 +1348,45 @@ Check("scaffold-requires-only-selected-profile-source-inputs", () =>
         "Expected the complete fourteen-file Small API scaffold.");
 });
 
+Check("scaffold-preserves-sdk-and-nuget-policy-bytes", () =>
+{
+    var source = CreateSourceFixture(Scope(), includeSmallApi: true);
+    var policyInputs = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+    foreach (var fileName in new[] { "global.json", "NuGet.Config" })
+    {
+        var input = Path.Combine(source, fileName);
+        var original = File.ReadAllBytes(input);
+        var text = Encoding.UTF8.GetString(original).ReplaceLineEndings("\r\n")
+            .Replace("\r\n ", "\r\n   ", StringComparison.Ordinal);
+        if (fileName == "NuGet.Config")
+        {
+            const string rootTag = "<configuration>";
+            Assert(text.Contains(rootTag, StringComparison.Ordinal), "Expected the NuGet configuration root in the fixture.");
+            text = text.Replace(rootTag, rootTag + "\r\n    <!-- Policy formatting fixture -->", StringComparison.Ordinal);
+        }
+        File.WriteAllBytes(input, Encoding.UTF8.GetBytes(text));
+        var formatted = File.ReadAllBytes(input);
+        Assert(!formatted.AsSpan().SequenceEqual(original), $"{fileName} fixture must differ from the checkout bytes.");
+        policyInputs.Add(fileName, formatted);
+    }
+
+    foreach (var profile in new[] { "portable-request-reply", "small-api" })
+    {
+        var target = Path.Combine(Scope(), "consumer");
+        var result = Run([.. NewArguments(target, root: source), "--profile", profile]);
+        Assert(result.Code == 0 && result.Error.Length == 0, $"{profile} must accept the reformatted policy files: {result.Error}");
+        using var report = JsonDocument.Parse(result.Output);
+        Assert(report.RootElement.GetProperty("profile").GetString() == profile, $"Expected the {profile} scaffold.");
+        foreach (var (fileName, before) in policyInputs)
+        {
+            Assert(File.ReadAllBytes(Path.Combine(target, fileName)).AsSpan().SequenceEqual(before),
+                $"{profile} must copy {fileName} byte-for-byte from the fixture.");
+            Assert(File.ReadAllBytes(Path.Combine(source, fileName)).AsSpan().SequenceEqual(before),
+                $"{profile} must leave the fixture's {fileName} bytes unchanged.");
+        }
+    }
+});
+
 Check("small-api-exact-files-determinism-and-profile-specific-validation", () =>
 {
     var parent = Scope(); var first = Path.Combine(parent, "first"); var second = Path.Combine(parent, "second");
