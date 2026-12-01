@@ -1241,6 +1241,27 @@ Check("small-api-validate-reports-plan-with-explicitly-disabled-worker", () =>
         "Expected the Worker decision to report explicit disablement.");
 });
 
+Check("small-api-validate-sparse-graphql-plan-requires-host", () =>
+{
+    const string graphqlOnly = "\"graphql\": { \"Enabled\": true }";
+    var result = ValidateConfigByteFixture(ConfigByteFixture(modules: graphqlOnly), "small-api");
+    AssertConfigByteSuccess(result, "small-api");
+    using var json = JsonDocument.Parse(result.Output);
+    var plan = json.RootElement;
+    Assert(plan.GetProperty("activationOrder").EnumerateArray().Select(module => module.GetString()).SequenceEqual(["host", "graphql"]),
+        "Expected the required host before GraphQL and no other module in the activation order.");
+    var enabled = plan.GetProperty("modules").EnumerateArray()
+        .Where(module => module.GetProperty("isEnabled").GetBoolean())
+        .Select(module => module.GetProperty("id").GetString())
+        .Order(StringComparer.Ordinal);
+    Assert(enabled.SequenceEqual(["graphql", "host"]), "Expected only GraphQL and its required host to be enabled.");
+
+    var hostDisabled = ConfigByteFixture(modules: $$"""
+        {{graphqlOnly}}, "host": { "Enabled": false }
+        """);
+    AssertDiagnostic(ValidateConfigByteFixture(hostDisabled, "small-api"), "config.invalid", nestedCode: "PLAN_FORBIDDEN");
+});
+
 string[] SmallArguments(string target) => [.. NewArguments(target), "--profile", "small-api"];
 string[] smallFiles = ["Catalog.cs", "Consumer.csproj", "ContractExport.cs", "FixtureHost.cs", "NuGet.Config", "Program.cs", "README.md", "SelfTest.cs",
     "appsettings.graphql-only.json", "appsettings.graphql.json", "appsettings.json", "appsettings.off.json", "engine-source.json", "global.json"];
