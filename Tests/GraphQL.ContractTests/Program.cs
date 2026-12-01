@@ -250,6 +250,127 @@ await Check("graphql-deadline-cleanup-retains-capacity-and-allows-readmission", 
     CheckCooperativeDeadlineAsync(DeadlineScenario.ExpireDuringExecutionWithBudget));
 await Check("graphql-deadline-during-cleanup-preserves-typed-data", () =>
     CheckCooperativeDeadlineAsync(DeadlineScenario.ExpireDuringDisposal));
+await Check("shared-http-graphql-drain-closes-admission-before-last-cleanup", CheckSharedBudgetDrainAsync);
+
+async Task CheckSharedBudgetDrainAsync()
+{
+    var watchdog = TimeSpan.FromSeconds(15); // Failure bound only; barriers control the order.
+    const string capacityMessage = "Operation capacity is temporarily unavailable.";
+    OperationBinding<Request, Response> drainBinding = new("catalog.drain", _ => null);
+    var budget = new OperationConcurrencyBudget(3);
+    var probe = new SharedDrainProbe(budget, drainBinding.OperationId);
+    var drainCatalog = new GraphQLOperationCatalog.Builder().AddQuery("drainItem", drainBinding).Build();
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    host.Services.AddSingleton<ITransportOperationDispatcher>(probe);
+    host.Services.AddCehpalonGraphQL(drainCatalog);
+    await using var app = host.Build();
+    app.Use(async (http, next) =>
+    {
+        http.User = Principal();
+        await next(http);
+    });
+    app.MapCehpalonGraphQL();
+    using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+
+    static ClaimsPrincipal Principal() => new(new ClaimsIdentity([new Claim("sub", "fixture")], "test-fixture"));
+
+    async Task<(int Status, string? ContentType, string Body)> SendHttpAsync(int id)
+    {
+        using var request = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new { tenant = "A", id }));
+        using var response = new MemoryStream();
+        var http = new DefaultHttpContext { RequestServices = app.Services, User = Principal() };
+        http.Request.Method = "POST";
+        http.Request.ContentType = "application/json";
+        http.Request.Body = request;
+        http.Response.Body = response;
+        await OperationHttpAdapter.ExecuteAsync(http, drainBinding);
+        return (http.Response.StatusCode, http.Response.ContentType, Encoding.UTF8.GetString(response.ToArray()));
+    }
+
+    async Task<(HttpStatusCode Status, string Body)> SendGraphQLAsync(string alias, int id)
+    {
+        var query = $$"""{ {{alias}}: drainItem(input:{tenant:"A",id:{{id}}}){tenant id label} }""";
+        using var content = new StringContent(Envelope(query), Encoding.UTF8, "application/json");
+        using var response = await loopback.PostAsync("/graphql", content);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync());
+    }
+
+    void AssertState(bool closed, int active, int httpDisposals, int graphQLDisposals)
+    {
+        var snapshot = budget.GetSnapshot();
+        Assert(snapshot == new OperationConcurrencySnapshot(3, active, closed),
+            $"Expected closed={closed}, active={active} of 3; got {snapshot}.");
+        Assert(probe.Creations == 2 && probe.Http.Disposals == httpDisposals && probe.GraphQL.Disposals == graphQLDisposals,
+            $"Expected two factories and disposals {httpDisposals}/{graphQLDisposals}; got {probe.Creations} factories and {probe.Http.Disposals}/{probe.GraphQL.Disposals} disposals.");
+    }
+
+    var started = new List<Task>();
+    try
+    {
+        using var startup = new CancellationTokenSource(watchdog);
+        await app.StartAsync(startup.Token);
+        loopback.BaseAddress = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single());
+        var http = SendHttpAsync(SharedDrainProbe.HttpId);
+        started.Add(http);
+        var graphQL = SendGraphQLAsync("kept", SharedDrainProbe.GraphQLId);
+        started.Add(graphQL);
+        await Task.WhenAll(probe.Http.Entered.Task, probe.GraphQL.Entered.Task).WaitAsync(watchdog);
+        AssertState(false, 2, 0, 0);
+        Assert(!http.IsCompleted && !graphQL.IsCompleted, "Both successes must wait in owned cleanup.");
+
+        var drain = budget.DrainAsync();
+        started.Add(drain);
+        AssertState(true, 2, 0, 0);
+        Assert(!drain.IsCompleted, "Closing admission with a spare slot must not finish the drain.");
+
+        var newHttp = SendHttpAsync(43);
+        started.Add(newHttp);
+        var rejectedHttp = await newHttp.WaitAsync(watchdog);
+        using var problem = JsonDocument.Parse(rejectedHttp.Body);
+        using var expectedProblem = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            type = "about:blank", title = capacityMessage, status = 503, code = OperationConcurrencyBudget.CapacityExceededCode
+        }));
+        Assert(rejectedHttp.Status == 503 && rejectedHttp.ContentType == "application/problem+json; charset=utf-8"
+            && JsonElement.DeepEquals(problem.RootElement, expectedProblem.RootElement), rejectedHttp.Body);
+
+        var newGraphQL = SendGraphQLAsync("closed", 44);
+        started.Add(newGraphQL);
+        AssertFieldError(await newGraphQL.WaitAsync(watchdog), "closed", OperationConcurrencyBudget.CapacityExceededCode, capacityMessage);
+        AssertState(true, 2, 0, 0);
+        Assert(!drain.IsCompleted && !http.IsCompleted && !graphQL.IsCompleted,
+            "Rejecting either fresh request must not finish the drain or disturb either admitted request.");
+
+        probe.Http.Release.SetResult();
+        var keptHttp = await http.WaitAsync(watchdog);
+        using var httpJson = JsonDocument.Parse(keptHttp.Body);
+        using var expectedHttp = JsonDocument.Parse("""{"tenant":"A","id":41,"label":"drain-41","child":null}""");
+        Assert(keptHttp.Status == 200 && JsonElement.DeepEquals(httpJson.RootElement, expectedHttp.RootElement), keptHttp.Body);
+        AssertState(true, 1, 1, 0);
+        Assert(!drain.IsCompleted && !graphQL.IsCompleted, "Releasing only HTTP cleanup must leave GraphQL and the drain pending.");
+
+        probe.GraphQL.Release.SetResult();
+        var keptGraphQL = await graphQL.WaitAsync(watchdog);
+        using var graphQLJson = JsonDocument.Parse(keptGraphQL.Body);
+        using var expectedGraphQL = JsonDocument.Parse("""{"data":{"kept":{"tenant":"A","id":42,"label":"drain-42"}}}""");
+        Assert(keptGraphQL.Status == HttpStatusCode.OK && JsonElement.DeepEquals(graphQLJson.RootElement, expectedGraphQL.RootElement), keptGraphQL.Body);
+        await drain.WaitAsync(watchdog);
+        AssertState(true, 0, 1, 1);
+    }
+    finally
+    {
+        probe.Http.Release.TrySetResult();
+        probe.GraphQL.Release.TrySetResult();
+        try { await Task.WhenAll(started).WaitAsync(watchdog); }
+        finally
+        {
+            using var stop = new CancellationTokenSource(watchdog);
+            await app.StopAsync(stop.Token).WaitAsync(watchdog);
+        }
+    }
+}
 
 async Task CheckCooperativeDeadlineAsync(DeadlineScenario scenario)
 {
@@ -529,6 +650,59 @@ public sealed class Fixture : ITransportOperationDispatcher
         return OperationResult<TResponse>.Success((TResponse)(object)new Response(input.Tenant,input.Id,"fixture-"+input.Tenant));
     }
 }
+
+sealed class SharedDrainProbe : ITransportOperationDispatcher
+{
+    public const int HttpId = 41, GraphQLId = 42;
+    private readonly OperationConcurrencyBudget budget;
+    private readonly OperationDispatcher dispatcher;
+    private int creations;
+    public int Creations => Volatile.Read(ref creations);
+    public DisposalGate Http { get; } = new();
+    public DisposalGate GraphQL { get; } = new();
+
+    public SharedDrainProbe(OperationConcurrencyBudget budget, string operationId)
+    {
+        this.budget = budget;
+        dispatcher = new(new OperationRegistryBuilder().Register<Request, Response>(operationId, () =>
+        {
+            Interlocked.Increment(ref creations);
+            return new Handler(this);
+        }).Build());
+    }
+
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken) =>
+        budget.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request, operationContext, cancellationToken);
+
+    public sealed class DisposalGate
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int disposals;
+        public int Disposals => Volatile.Read(ref disposals);
+
+        public async ValueTask DisposeHandlerAsync()
+        {
+            Entered.TrySetResult();
+            await Release.Task;
+            Interlocked.Increment(ref disposals);
+        }
+    }
+
+    private sealed class Handler(SharedDrainProbe probe) : IOperationHandler<Request, Response>, IAsyncDisposable
+    {
+        private DisposalGate? gate;
+        public ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token)
+        {
+            gate = request.Id switch { HttpId => probe.Http, GraphQLId => probe.GraphQL, _ => null };
+            return ValueTask.FromResult(OperationResult<Response>.Success(new(request.Tenant, request.Id, $"drain-{request.Id}")));
+        }
+
+        public ValueTask DisposeAsync() => gate?.DisposeHandlerAsync() ?? ValueTask.CompletedTask;
+    }
+}
+
 sealed class DeadlineBridge(OperationDispatcher dispatcher, OperationDeadline deadline, CooperativeDeadlineProbe probe,
     OperationConcurrencyBudget? budget)
     : ITransportOperationDispatcher
