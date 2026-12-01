@@ -87,6 +87,14 @@ neither a destination nor staging residue. `new --profile portable-request-reply
 still publishes its own scaffold from the same modified fixture and records the
 modified policy hash. Neither generated project is built by this check.
 
+`scaffold-requires-only-selected-profile-source-inputs` removes only
+`GraphQLOperationCatalog.cs` from a complete, owned Engine source fixture.
+Portable request/reply still publishes its exact nine files from that fixture.
+Small API exits 3 with empty stdout and one structured `path.io` diagnostic,
+leaving no destination or staging residue. Restoring the original catalog bytes
+lets Small API publish its exact fourteen files to the same destination. The
+check does not build either generated project or use package feeds.
+
 The Small API subset adds exact fourteen-file generation/determinism, pure validation
 of four profile configurations, unsupported capability rejection, all twenty-eight
 before/after file-write fault positions, a publication collision, and an injected
