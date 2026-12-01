@@ -1319,6 +1319,35 @@ Check("scaffold-validates-package-pins-for-selected-profile", () =>
     Assert(observedPolicy.GetProperty("sha256").GetString() == modifiedHash, "Portable scaffold must record the modified policy bytes.");
 });
 
+Check("scaffold-requires-only-selected-profile-source-inputs", () =>
+{
+    var source = CreateSourceFixture(Scope(), includeSmallApi: true);
+    var catalog = Path.Combine(source, "src", "Cehpalon.Engine.Transports.GraphQL", "GraphQLOperationCatalog.cs");
+    var original = File.ReadAllBytes(catalog);
+    File.Delete(catalog);
+
+    var portableTarget = Path.Combine(Scope(), "consumer");
+    var portable = Run([.. NewArguments(portableTarget, root: source), "--profile", "portable-request-reply"]);
+    Assert(portable.Code == 0 && portable.Error.Length == 0, "Portable scaffold must not require the GraphQL catalog: " + portable.Error);
+    Assert(Snapshot(portableTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(expectedFiles.Order(StringComparer.Ordinal)),
+        "Expected the complete nine-file portable scaffold.");
+
+    var smallParent = Scope();
+    var smallTarget = Path.Combine(smallParent, "consumer");
+    string[] smallArgs = [.. NewArguments(smallTarget, root: source), "--profile", "small-api"];
+    var rejected = Run(smallArgs);
+    Assert(rejected.Code == 3 && rejected.Output.Length == 0, "Missing Small API source input must return exit 3 with empty stdout.");
+    Assert(rejected.Error == """{"success":false,"code":"path.io","message":"The source, configuration or output path could not be safely read or written."}""" + Environment.NewLine,
+        "Expected one structured path.io error on stderr.");
+    AssertNoPublish(smallParent, smallTarget);
+
+    File.WriteAllBytes(catalog, original);
+    var retry = Run(smallArgs);
+    Assert(retry.Code == 0 && retry.Error.Length == 0, "Small API must scaffold to the same destination after restoring the catalog: " + retry.Error);
+    Assert(Snapshot(smallTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(smallFiles.Order(StringComparer.Ordinal)),
+        "Expected the complete fourteen-file Small API scaffold.");
+});
+
 Check("small-api-exact-files-determinism-and-profile-specific-validation", () =>
 {
     var parent = Scope(); var first = Path.Combine(parent, "first"); var second = Path.Combine(parent, "second");
