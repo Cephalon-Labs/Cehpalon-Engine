@@ -936,6 +936,63 @@ Check("valid-generated-config-validates-without-changing-files", () =>
     SameSnapshot(before, parent);
 });
 
+Check("portable-validate-plans-without-invoking-selected-factories", () =>
+{
+    var parent = Scope();
+    var target = Path.Combine(parent, "consumer");
+    var scaffold = Run([.. NewArguments(target), "--profile", "portable-request-reply"]);
+    Assert(scaffold.Code == 0 && scaffold.Error.Length == 0, "Portable scaffold failed: " + scaffold.Error);
+    var off = Path.Combine(target, "appsettings.off.json");
+
+    string[] Entries() => Directory.EnumerateFileSystemEntries(parent, "*", SearchOption.AllDirectories)
+        .Order(StringComparer.Ordinal).ToArray();
+
+    void ValidatePlan(string configPath, bool optionalEnabled, string[] order)
+    {
+        var files = Snapshot(parent);
+        var entries = Entries();
+        var result = Run("validate", "--profile", "portable-request-reply", "--config", configPath);
+        SameSnapshot(files, parent);
+        Assert(Entries().SequenceEqual(entries), "Validation left unexpected filesystem entries.");
+
+        AssertConfigByteSuccess(result, "portable-request-reply");
+        using var json = JsonDocument.Parse(result.Output);
+        var plan = json.RootElement;
+        Assert(plan.GetProperty("activationOrder").EnumerateArray().Select(module => module.GetString()).SequenceEqual(order),
+            "Expected activation order [" + string.Join(", ", order) + "].");
+        var modules = plan.GetProperty("modules").EnumerateArray().ToDictionary(module => module.GetProperty("id").GetString()!);
+
+        void AssertDecision(string id, bool enabled, string reason)
+        {
+            var decision = modules[id];
+            Assert(decision.GetProperty("isEnabled").GetBoolean() == enabled && decision.GetProperty("reason").GetString() == reason,
+                $"Expected {id} decision with isEnabled={enabled} and reason '{reason}'.");
+        }
+
+        AssertDecision("app", false, "explicit Enabled:false");
+        AssertDecision("optional", optionalEnabled, optionalEnabled ? "explicit Enabled:true" : "explicit Enabled:false");
+        AssertDecision("core", optionalEnabled, optionalEnabled ? "support dependency of optional" : "not selected or required");
+    }
+
+    var previousDirectory = Directory.GetCurrentDirectory();
+    try
+    {
+        Directory.SetCurrentDirectory(parent);
+        ValidatePlan(off, optionalEnabled: false, order: []);
+
+        // The generated consumer's optional factory throws if activated. Select it only for planning.
+        var config = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(off))!;
+        config["Cehpalon"]!["Modules"]!["optional"]!["Enabled"] = true;
+        var optional = Path.Combine(target, "appsettings.optional.json");
+        File.WriteAllText(optional, config.ToJsonString());
+        ValidatePlan(optional, optionalEnabled: true, order: ["core", "optional"]);
+    }
+    finally
+    {
+        Directory.SetCurrentDirectory(previousDirectory);
+    }
+});
+
 foreach (var setting in new (string Name, string From, string To)[]
 {
     ("unsupported-topology", "SingleProcess", "Distributed"),
