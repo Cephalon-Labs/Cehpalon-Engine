@@ -1,6 +1,6 @@
 # Experimental GraphQL HTTP adapter
 
-This opt-in adapter targets the locked .NET 11 RC3 / HotChocolate 16.7.1 profile. It is not an IdP, provider, supported-Windows or production qualification. The HTTP adapter project has no dependency on this project.
+This opt-in adapter targets the locked .NET 11 GA SDK 11.0.100 / HotChocolate 16.7.1 profile. It is not an IdP, provider, supported-Windows or production qualification. The HTTP adapter project has no dependency on this project.
 
 Create a `GraphQLOperationCatalog.Builder`, add explicitly named typed query/mutation fields using the same `OperationBinding<TRequest,TResponse>` used by HTTP, then `Build()`. The immutable catalog requires a query field, rejects duplicate fields and supports at most 256 fields. Its construction registers no services, executes no validators and creates no business handlers. Public class/record request and response DTOs form the GraphQL contract; HotChocolate infers their fields. No handler or operation discovery takes place. Treat DTO field changes as schema changes.
 

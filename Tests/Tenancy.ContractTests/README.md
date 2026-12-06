@@ -1,6 +1,6 @@
 # Tenant contract executable
 
-Run with the repository-pinned private .NET11 RC3 SDK:
+Run with the repository-pinned .NET 11 GA SDK 11.0.100 (see `global.json`):
 
 ```text
 dotnet restore Tests/Tenancy.ContractTests/Tenancy.ContractTests.csproj --locked-mode --configfile NuGet.Config

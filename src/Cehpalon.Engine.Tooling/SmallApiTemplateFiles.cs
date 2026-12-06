@@ -206,7 +206,10 @@ SDK/MSBuild parent policy must be trusted. Revalidate actual source and package
 locks before reusing evidence. GraphQL/JWT versions are pinned to the observed Engine
 package policy, not claimed latest. Compiler-only CodeGeneration/Roslyn must not
 appear in the runtime dependency graph. Full #20 tooling benchmark, arbitrary transport schema
-generation, packaging/global-tool, AOT/trimming, #3 and production gates remain open.
+generation, packaging/global-tool, AOT/trimming and production gates remain open.
+#3 (.NET 11 GA SDK/provider compatibility) closed on 2026-11-23. It covers only its
+SDK/provider compatibility criteria and does not qualify this scaffold, its
+transports or providers; every feature remains M0.
 """);
         return files;
     }
