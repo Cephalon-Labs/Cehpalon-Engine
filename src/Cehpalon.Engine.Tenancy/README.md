@@ -3,7 +3,7 @@
 This BCL-only assembly references Core and Identity.Contracts. It is an in-process
 request/reply boundary, not a JWT/OIDC validator, provider sandbox, RLS implementation,
 distributed revocation service or real transport certification. Full #7/#8 acceptance
-and #3 supported-Windows qualification remain open; umbrella maturity remains M0.
+remains open; #3 closed on 2026-11-23 without qualifying this boundary; umbrella maturity remains M0.
 
 `TenantOperationRegistryBuilder.Register<TRequest,TResponse>` binds an operation ID,
 action and resource kind in trusted startup code. A required pure `freezeRequest`
