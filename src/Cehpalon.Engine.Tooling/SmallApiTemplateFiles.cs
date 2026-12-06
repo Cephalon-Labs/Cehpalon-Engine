@@ -209,7 +209,8 @@ appear in the runtime dependency graph. Full #20 tooling benchmark, arbitrary tr
 generation, packaging/global-tool, AOT/trimming and production gates remain open.
 #3 (.NET 11 GA SDK/provider compatibility) closed on 2026-11-23. It covers only its
 SDK/provider compatibility criteria and does not qualify this scaffold, its
-transports or providers; every feature remains M0.
+HTTP/GraphQL transports or its fixture authority; all Engine feature maturity
+remains M0.
 """);
         return files;
     }
