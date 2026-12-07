@@ -27,6 +27,16 @@ empty stderr. Both rejections return exit 2 with one JSON line on stderr and
 empty stdout, without echoing fixture paths or data. Validation preserves input
 bytes and creates no output files or directories.
 
+`portable-validate-plans-without-invoking-selected-factories` validates the
+portable request/reply scaffold's emitted `appsettings.off.json`. The plan has
+an empty activation order, explicitly disables `app` and `optional`, and leaves
+`core` neither selected nor required. An owned copy changes only
+`optional.Enabled` to `true`: the plan orders `core` before `optional`, adds
+`core` as its support dependency, and keeps `app` explicitly disabled. Both runs
+exit 0 with one JSON success line and empty stderr, preserve the input bytes,
+and leave no extra files or directories. The generated consumer's optional
+factory throws if activated; offline planning does not build or run the consumer.
+
 With API and GraphQL enabled and Worker explicitly disabled, offline
 `validate --profile small-api` exits 0 with empty stderr and reports the exact
 activation order `host`, `api`, `graphql`. The `modules` array retains the
