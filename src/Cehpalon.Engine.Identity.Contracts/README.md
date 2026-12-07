@@ -31,7 +31,7 @@ the surrounding secured dispatcher must recheck expiration before business work.
 
 The executable [contract suite](../../Tests/Identity.ContractTests/README.md)
 tests component data/lifetime/trust boundaries only. Local Windows26H2 is
-observational/unlisted; #3 remains Blocked and hosted CI is unpassed. No complete
+observational/unlisted; #3 closed on 2026-11-23 without qualifying this component; hosted component CI passes on `main`. No complete
 tenant/provider/transport/security/production or Maturity promotion is claimed.
 
 ## Optional session-status observation

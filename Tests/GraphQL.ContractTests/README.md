@@ -1,6 +1,6 @@
 # GraphQL adapter contracts
 
-Run with the repository's locked private .NET 11 RC3 SDK. This executable uses real loopback Kestrel HTTP and a finite server-owned authenticated-principal fixture. It deliberately does not implement or prove JWT/OIDC authentication, TLS or tenant authority; the external Small API consumer exercises those separately.
+Run with the repository's locked .NET 11 GA SDK 11.0.100 (see `global.json`). This executable uses real loopback Kestrel HTTP and a finite server-owned authenticated-principal fixture. It deliberately does not implement or prove JWT/OIDC authentication, TLS or tenant authority; the external Small API consumer exercises those separately.
 
 Restore `GraphQL.ContractTests.csproj` in locked mode with the repository `NuGet.Config`, build Release with warnings as errors and a fresh artifacts directory, then run its DLL with `--output=<fresh-results.json>`. The executable returns nonzero on any failed check and writes every result; retain failed attempts. No test packages or host-global settings are required.
 
@@ -20,4 +20,4 @@ A third run puts a shared one-slot Core `OperationConcurrencyBudget` around regi
 
 `shared-http-graphql-drain-closes-admission-before-last-cleanup` holds one successful `DefaultHttpContext` HTTP dispatch and one successful loopback GraphQL dispatch in separate async disposal gates. Both use the same three-slot Core budget. `DrainAsync` closes admission with a slot still free. Fresh HTTP and GraphQL requests receive the standard HTTP 503 problem and HTTP 200 GraphQL field error, respectively, both with `operation.capacity_exceeded` and neither activating a handler. Releasing HTTP cleanup preserves its original success and leaves one active operation and the drain pending. Releasing GraphQL cleanup preserves its original typed data and completes the drain with admission still closed, zero active operations, and one disposal per admitted handler. This tests admission closure, not saturation, readmission, or host shutdown.
 
-Windows 26H2 results remain observations and do not unblock #3. WSL results are Linux-in-WSL observations rather than native deployment or hosted CI proof. No benchmark or load thresholds are asserted here.
+Windows 26H2 results remain observations; #3's 2026-11-23 closure does not qualify this transport. WSL results are Linux-in-WSL observations rather than native deployment or hosted CI proof. No benchmark or load thresholds are asserted here.

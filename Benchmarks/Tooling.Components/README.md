@@ -5,7 +5,7 @@ emit against an independently authored, typed manual registration compilation.
 The manual baseline is already authored: its authoring cost is not timed. This is
 not a competitive framework comparison, full tooling qualification, or runtime
 dispatch benchmark. #20 remains M0 with its full Test/Benchmark gate Planned;
-provider/Windows SDK evidence for #3 remains separate and Blocked.
+#3 (.NET 11 GA SDK/provider compatibility) closed separately on 2026-11-23 and does not qualify this benchmark.
 
 Build with the repository's pinned .NET SDK, then invoke the built executable:
 

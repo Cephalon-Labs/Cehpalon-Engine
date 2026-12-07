@@ -1,6 +1,6 @@
 # Experimental GraphQL HTTP adapter
 
-This opt-in adapter targets the locked .NET 11 RC3 / HotChocolate 16.7.1 profile. It is not an IdP, provider, supported-Windows or production qualification. The HTTP adapter project has no dependency on this project.
+This opt-in adapter targets `net11.0` with HotChocolate 16.7.1 and builds with the locked .NET 11 GA SDK 11.0.100. It is not an IdP, provider, supported-Windows or production qualification. The HTTP adapter project has no dependency on this project.
 
 Create a `GraphQLOperationCatalog.Builder`, add explicitly named typed query/mutation fields using the same `OperationBinding<TRequest,TResponse>` used by HTTP, then `Build()`. The immutable catalog requires a query field, rejects duplicate fields and supports at most 256 fields. Its construction registers no services, executes no validators and creates no business handlers. Public class/record request and response DTOs form the GraphQL contract; HotChocolate infers their fields. No handler or operation discovery takes place. Treat DTO field changes as schema changes.
 
@@ -16,6 +16,6 @@ The resolver reports these field errors through Hot Chocolate and returns `null`
 
 The dispatcher receives cancellation linked from the HTTP request and GraphQL resolver. The adapter checks cancellation before and after the dispatcher await. A canceled invocation is not a rollback promise for business effects already performed. The host owns business/resource lifetimes and concurrency/transaction behavior.
 
-`Tests/GraphQL.ContractTests` uses real loopback Kestrel HTTP with a finite trusted principal fixture. It tests mapping, immutable catalog, validation, safe errors, byte limits, malformed/ambiguous bodies, schema exposure, depth/cost, cancellation and unsupported protocol features. It does not validate real identity tokens, TLS or tenant sources; the separate consumer provides those scoped proofs. Windows local observations do not clear #3.
+`Tests/GraphQL.ContractTests` uses real loopback Kestrel HTTP with a finite trusted principal fixture. It tests mapping, immutable catalog, validation, safe errors, byte limits, malformed/ambiguous bodies, schema exposure, depth/cost, cancellation and unsupported protocol features. It does not validate real identity tokens, TLS or tenant sources; the separate consumer provides those scoped proofs. Windows local observations and #3's 2026-11-23 closure do not qualify this adapter.
 
 Implementation facts checked against the actual 16.7.1 package XML and compiled APIs: `DisableIntrospection(true)` (the newer online `AllowIntrospection(false)` name is not available in this lock), `AddMaxExecutionDepthRule(8)`, `ModifyCostOptions`, `AllowedBatching.None`, and `MapGraphQLHttp`. Primary documentation: [endpoints](https://chillicream.com/docs/hotchocolate/server/endpoints), [request limits](https://chillicream.com/docs/hotchocolate/security/request-limits), [cost analysis](https://chillicream.com/docs/hotchocolate/security/cost-analysis), [16.7 migration](https://chillicream.com/docs/hotchocolate/migrating/migrate-from-16-6-to-16-7).
