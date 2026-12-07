@@ -14,6 +14,9 @@ registration, cancellation, synchronous and asynchronous disposal, preservation
 of execution and cleanup failures, concurrent dispatch, shared handlers, and the
 BCL-only assembly boundary. Dispatch telemetry cases exercise first publication,
 bounded outcomes, trace capture and overlap, async cleanup, and callback reentry.
+Completion log projection cases pin the native outcome set, the fixed fields and
+severities, ID pairing and the host's correlation choice, invalid-record rejection,
+and a live W3C dispatch whose projected fields omit private context and baggage.
 Shared operation deadline cases hold two calls open on one policy with owned fake
 timers and signals. Only the targeted call expires; the other returns its original
 success result or propagates its own caller cancellation. Each timer is disposed

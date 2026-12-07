@@ -109,3 +109,24 @@ notification while retaining normal dispatch behavior. A detached call
 whose execution context does not flow is an independent invocation. Use a
 prompt callback that returns without waiting for its own operation or for an
 enclosing admission budget to drain.
+
+## Completion log projection
+
+`OperationDispatchCompletionLogRecord` is experimental (M0). Its
+`ProjectOrNull` turns one completion into the fixed structured-log fields
+proposed by the draft #18 observability contract: `event_name`,
+`timestamp_utc`, `severity`, `outcome` and `duration_ms`, plus `trace_id`
+and `span_id` together. `ToFields` returns them in that order. Severity is
+`info` for `success`, `failure` and `canceled`, `error` for `fault`, and
+`warn` for `unknown`, which appears only for an undefined enum value.
+
+The host supplies the UTC observation time and decides whether the IDs may be
+logged. Pass `includeCorrelation: false` unless the host has applied its
+trust policy to the request context; the projection cannot tell. It omits both
+IDs when either is absent or all zero. A non-UTC timestamp or a negative
+duration rejects the record and returns null. The record has no message text,
+tenant, identity, payload, operation ID, caller correlation or exception data.
+
+The projection writes, buffers and exports nothing; the host owns the logger,
+sink, export, access and retention. It is not wired into adapters or
+generated templates. No timing or overhead claim is made.
