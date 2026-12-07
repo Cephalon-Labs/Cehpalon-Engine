@@ -1,6 +1,6 @@
 # GraphQL adapter contracts
 
-Run with the repository's locked private .NET 11 RC3 SDK. This executable uses real loopback Kestrel HTTP and a finite server-owned authenticated-principal fixture. It deliberately does not implement or prove JWT/OIDC authentication, TLS or tenant authority; the external Small API consumer exercises those separately.
+Run with the repository's locked .NET 11 GA SDK 11.0.100 (see `global.json`). This executable uses real loopback Kestrel HTTP and a finite server-owned authenticated-principal fixture. It deliberately does not implement or prove JWT/OIDC authentication, TLS or tenant authority; the external Small API consumer exercises those separately.
 
 Restore `GraphQL.ContractTests.csproj` in locked mode with the repository `NuGet.Config`, build Release with warnings as errors and a fresh artifacts directory, then run its DLL with `--output=<fresh-results.json>`. The executable returns nonzero on any failed check and writes every result; retain failed attempts. No test packages or host-global settings are required.
 
