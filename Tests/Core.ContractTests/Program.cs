@@ -1047,6 +1047,163 @@ await Check("operation-deadline-preserves-expiry-and-cleanup-aggregate", async (
     Assert(handler.DisposeCalls == 1 && clock.Timer?.Disposed == true);
 });
 
+var logTime = new DateTimeOffset(2000, 1, 1, 0, 0, 0, TimeSpan.Zero);
+var logTraceId = ActivityTraceId.CreateFromString("01010101010101010101010101010101");
+var logSpanId = ActivitySpanId.CreateFromString("0202020202020202");
+OperationDispatchCompletion LogCompletion(OperationDispatchOutcome outcome, ActivityTraceId? trace = null,
+    ActivitySpanId? span = null, TimeSpan? duration = null) => new(outcome, duration ?? TimeSpan.FromMilliseconds(2), trace, span);
+OperationDispatchCompletionLogRecord ProjectLog(OperationDispatchCompletion completion, bool includeCorrelation = true)
+    => OperationDispatchCompletionLogRecord.ProjectOrNull(completion, logTime, includeCorrelation)
+        ?? throw new InvalidOperationException("The projection unexpectedly rejected the record.");
+
+await Check("dispatch-outcome-enum-is-the-pinned-native-set", () => Sync(() =>
+{
+    // Adding or renaming an outcome changes the histogram tags and the log contract; revise both first.
+    Assert(Enum.GetNames<OperationDispatchOutcome>().SequenceEqual(new[] { "Success", "Failure", "Canceled", "Fault" }));
+    Assert(Enum.GetValues<OperationDispatchOutcome>().Select(value => (int)value).SequenceEqual(new[] { 0, 1, 2, 3 }));
+}));
+
+await Check("completion-log-maps-each-outcome-to-a-fixed-severity", () => Sync(() =>
+{
+    var expected = new (OperationDispatchOutcome Outcome, string Name, string Severity)[]
+    {
+        (OperationDispatchOutcome.Success, "success", "info"),
+        (OperationDispatchOutcome.Failure, "failure", "info"),
+        (OperationDispatchOutcome.Canceled, "canceled", "info"),
+        (OperationDispatchOutcome.Fault, "fault", "error"),
+        ((OperationDispatchOutcome)4, "unknown", "warn"),
+        ((OperationDispatchOutcome)(-1), "unknown", "warn"),
+        ((OperationDispatchOutcome)int.MaxValue, "unknown", "warn")
+    };
+    foreach (var (outcome, name, severity) in expected)
+    {
+        var record = ProjectLog(LogCompletion(outcome));
+        Assert(record.Outcome == name && record.Severity == severity, $"{outcome}: {record.Outcome}/{record.Severity}");
+        Assert(record.EventName == OperationDispatchCompletion.EventName);
+        var fields = record.ToFields();
+        Assert((string)fields[2].Value == severity && (string)fields[3].Value == name, $"{outcome}: fields differ");
+    }
+}));
+
+await Check("completion-log-exposes-only-allowlisted-fields", () => Sync(() =>
+{
+    var type = typeof(OperationDispatchCompletionLogRecord);
+    Assert(type.IsSealed && type.GetConstructors().Length == 0, "The record must have no public constructor.");
+    var instance = type.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+    Assert(instance.Select(property => property.Name).Order(StringComparer.Ordinal).SequenceEqual(new[]
+        { "DurationMs", "EventName", "Outcome", "Severity", "SpanId", "TimestampUtc", "TraceId" }));
+    Assert(instance.All(property => property.SetMethod is null), "Record properties must be get-only.");
+    const System.Reflection.BindingFlags publicMembers = System.Reflection.BindingFlags.Public |
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+    Assert(type.GetFields(publicMembers).Length == 0 && type.GetEvents(publicMembers).Length == 0 &&
+        type.GetNestedTypes().Length == 0, "The record must not expose fields, events or nested types.");
+    var members = type.GetMembers(publicMembers).Select(member => member.MemberType + " " + member.Name)
+        .Order(StringComparer.Ordinal).ToArray();
+    Assert(members.SequenceEqual(new[]
+    {
+        "Method ProjectOrNull", "Method ToFields", "Method get_DurationMs", "Method get_EventName", "Method get_FieldNames",
+        "Method get_Outcome", "Method get_Severity", "Method get_SpanId", "Method get_TimestampUtc", "Method get_TraceId",
+        "Property DurationMs", "Property EventName", "Property FieldNames", "Property Outcome", "Property Severity",
+        "Property SpanId", "Property TimestampUtc", "Property TraceId"
+    }.Order(StringComparer.Ordinal)), "Public surface: " + string.Join(", ", members));
+    Assert(OperationDispatchCompletionLogRecord.FieldNames.SequenceEqual(new[]
+        { "event_name", "timestamp_utc", "severity", "outcome", "duration_ms", "trace_id", "span_id" }));
+    Assert(OperationDispatchCompletionLogRecord.FieldNames is not string[], "The field-name list must not be a mutable array.");
+
+    var correlated = ProjectLog(LogCompletion(OperationDispatchOutcome.Success, logTraceId, logSpanId)).ToFields();
+    Assert(correlated.Select(field => field.Key).SequenceEqual(OperationDispatchCompletionLogRecord.FieldNames));
+    var uncorrelated = ProjectLog(LogCompletion(OperationDispatchOutcome.Success)).ToFields();
+    Assert(uncorrelated.Select(field => field.Key).SequenceEqual(OperationDispatchCompletionLogRecord.FieldNames.Take(5)));
+    Assert(correlated is not List<KeyValuePair<string, object>> && correlated is not KeyValuePair<string, object>[],
+        "Fields must be a read-only snapshot.");
+}));
+
+await Check("completion-log-matches-the-draft-synthetic-example", () => Sync(() =>
+{
+    var fields = ProjectLog(LogCompletion(OperationDispatchOutcome.Success, logTraceId, logSpanId)).ToFields();
+    Assert(fields.Count == 7);
+    Assert((string)fields[0].Value == "cehpalon.operation.dispatch.completed");
+    Assert((DateTimeOffset)fields[1].Value == logTime && ((DateTimeOffset)fields[1].Value).Offset == TimeSpan.Zero);
+    Assert((string)fields[2].Value == "info" && (string)fields[3].Value == "success");
+    Assert((double)fields[4].Value == 2d);
+    Assert((string)fields[5].Value == "01010101010101010101010101010101" && (string)fields[6].Value == "0202020202020202");
+}));
+
+await Check("completion-log-includes-ids-only-together-and-when-permitted", () => Sync(() =>
+{
+    var both = ProjectLog(LogCompletion(OperationDispatchOutcome.Fault, logTraceId, logSpanId));
+    Assert(both.TraceId == "01010101010101010101010101010101" && both.SpanId == "0202020202020202");
+    var cases = new (string Name, OperationDispatchCompletion Completion, bool Permitted)[]
+    {
+        ("not-permitted", LogCompletion(OperationDispatchOutcome.Success, logTraceId, logSpanId), false),
+        ("absent", LogCompletion(OperationDispatchOutcome.Success), true),
+        ("trace-only", LogCompletion(OperationDispatchOutcome.Success, logTraceId, null), true),
+        ("span-only", LogCompletion(OperationDispatchOutcome.Success, null, logSpanId), true),
+        ("zero-trace", LogCompletion(OperationDispatchOutcome.Success, default(ActivityTraceId), logSpanId), true),
+        ("zero-span", LogCompletion(OperationDispatchOutcome.Success, logTraceId, default(ActivitySpanId)), true)
+    };
+    foreach (var (name, completion, permitted) in cases)
+    {
+        var record = ProjectLog(completion, permitted);
+        Assert(record.TraceId is null && record.SpanId is null && record.ToFields().Count == 5, name);
+        Assert(record.Outcome == "success" && record.DurationMs == 2d, name + " kept the required fields");
+    }
+}));
+
+await Check("completion-log-rejects-records-with-invalid-required-fields", () => Sync(() =>
+{
+    var valid = LogCompletion(OperationDispatchOutcome.Success, logTraceId, logSpanId);
+    foreach (var offset in new[] { TimeSpan.FromHours(7), TimeSpan.FromMinutes(-30), TimeSpan.FromHours(14) })
+        Assert(OperationDispatchCompletionLogRecord.ProjectOrNull(valid, new DateTimeOffset(2000, 1, 1, 0, 0, 0, offset), true) is null,
+            "A non-UTC timestamp must reject the record: " + offset);
+    foreach (var duration in new[] { TimeSpan.FromTicks(-1), TimeSpan.MinValue })
+        Assert(OperationDispatchCompletionLogRecord.ProjectOrNull(LogCompletion(OperationDispatchOutcome.Success, logTraceId, logSpanId, duration),
+            logTime, true) is null, "A negative duration must reject the record.");
+    Assert(OperationDispatchCompletionLogRecord.ProjectOrNull(valid, default, true) is null,
+        "An unset timestamp must reject the record.");
+    var latest = OperationDispatchCompletionLogRecord.ProjectOrNull(valid, DateTimeOffset.MaxValue, true);
+    Assert(latest?.TimestampUtc == DateTimeOffset.MaxValue, "Other UTC values are the host's responsibility.");
+    Assert(ProjectLog(LogCompletion(OperationDispatchOutcome.Success, duration: TimeSpan.Zero)).DurationMs == 0d);
+    var tick = ProjectLog(LogCompletion(OperationDispatchOutcome.Success, duration: TimeSpan.FromTicks(1))).DurationMs;
+    Assert(tick == 0.0001d && double.IsFinite(tick));
+    var largest = ProjectLog(LogCompletion(OperationDispatchOutcome.Success, duration: TimeSpan.MaxValue)).DurationMs;
+    Assert(double.IsFinite(largest) && largest > 0);
+}));
+
+await Check("completion-log-projects-live-dispatch-without-private-context", async () =>
+{
+    var records = new List<OperationDispatchCompletionLogRecord?>();
+    var permitted = true;
+    var registry = new OperationRegistryBuilder()
+        .Register<int, int>("test.run", () => new Handler((request, _, _) => ValueTask.FromResult(request < 0
+            ? OperationResult<int>.Failure(new OperationError("private.failure-code", "private failure message"))
+            : OperationResult<int>.Success(request))))
+        .Build();
+    var dispatcher = new OperationDispatcher(registry, completion =>
+        records.Add(OperationDispatchCompletionLogRecord.ProjectOrNull(completion, DateTimeOffset.UtcNow, permitted)));
+    var privateContext = new OperationContext("private-correlation",
+        new Dictionary<string, string> { ["private-key"] = "private-value", ["tenant"] = "synthetic-tenant-a" });
+    using (var activity = new Activity("private-activity").SetIdFormat(ActivityIdFormat.W3C).Start())
+    {
+        activity.AddBaggage("private-baggage", "private-value");
+        activity.AddTag("private-tag", "private-value");
+        Assert((await dispatcher.DispatchAsync<int, int>("test.run", 5, privateContext)).Value == 5);
+        Assert(!(await dispatcher.DispatchAsync<int, int>("test.run", -1, privateContext)).IsSuccess);
+        permitted = false;
+        Assert((await dispatcher.DispatchAsync<int, int>("test.run", 6, privateContext)).Value == 6);
+        Assert(records.Count == 3 && records.All(record => record is not null));
+        Assert(records[0]!.TraceId == activity.TraceId.ToHexString() && records[0]!.SpanId == activity.SpanId.ToHexString());
+        Assert(records.Select(record => record!.Outcome).SequenceEqual(new[] { "success", "failure", "success" }));
+        Assert(records[1]!.TraceId == records[0]!.TraceId);
+        Assert(records[2]!.TraceId is null && records[2]!.SpanId is null);
+    }
+    var rendered = string.Join("|", records.SelectMany(record => record!.ToFields())
+        .Select(field => field.Key + "=" + Convert.ToString(field.Value, System.Globalization.CultureInfo.InvariantCulture)));
+    foreach (var sentinel in new[] { "private", "synthetic-tenant-a", "test.run", "tenant" })
+        Assert(!rendered.Contains(sentinel, StringComparison.OrdinalIgnoreCase), "Projected fields leaked: " + sentinel);
+    Assert(records.All(record => record!.TimestampUtc.Offset == TimeSpan.Zero && record.DurationMs >= 0));
+});
+
 var output = new
 {
     observedAtUtc = DateTimeOffset.UtcNow,
