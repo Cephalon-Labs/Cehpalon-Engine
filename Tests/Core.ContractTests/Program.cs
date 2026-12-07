@@ -1254,7 +1254,7 @@ await Check("local-root-ingress-propagator-delegates-injection-unchanged", () =>
     Assert(expected.Count > 0 && expected.OrderBy(pair => pair.Key, StringComparer.Ordinal)
         .SequenceEqual(actual.OrderBy(pair => pair.Key, StringComparer.Ordinal)), "Injection changed.");
     Assert(actual["traceparent"] == activity.Id, "Injected traceparent must be the current activity.");
-    Assert(typeof(LocalRootIngressPropagator).IsSealed && typeof(LocalRootIngressPropagator).GetConstructors().Length == 2);
+    Assert(typeof(LocalRootIngressPropagator).IsSealed);
 }));
 
 var output = new

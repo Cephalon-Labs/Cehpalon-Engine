@@ -918,6 +918,8 @@ async Task<IngressObservation> ObserveIngressAsync(bool localRoot)
     request.Headers.TryAddWithoutValidation("traceparent", callerTraceParent);
     request.Headers.TryAddWithoutValidation("tracestate", "vendor=private");
     request.Headers.TryAddWithoutValidation("baggage", "private-key=private-value");
+    request.Headers.TryAddWithoutValidation("Request-Id", "|private.1.");
+    request.Headers.TryAddWithoutValidation("Correlation-Context", "private-key=private-value");
     using var response = await client.SendAsync(request);
     Assert(response.StatusCode == HttpStatusCode.OK, "Traced request: " + response.StatusCode);
     var echoed = response.Headers.Contains("traceparent") || response.Headers.Contains("tracestate");
@@ -944,6 +946,7 @@ await Check("local-root-ingress-propagator-ignores-caller-trace-context-on-mappe
         "Guarded host kept caller parent, state or baggage: " + guarded);
     // Core captures the local root, so completion IDs are not caller-chosen.
     Assert(guarded.CompletionTraceId == guarded.TraceId, "Completion trace: " + guarded.CompletionTraceId);
+    // Regression guard only: ASP.NET does not write these response headers today, so no control can show the detector firing.
     Assert(!control.Echoed && !guarded.Echoed, "Trace context must not be echoed in the response.");
 });
 
