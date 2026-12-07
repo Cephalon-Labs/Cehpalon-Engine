@@ -16,6 +16,18 @@ The resolver reports these field errors through Hot Chocolate and returns `null`
 
 The dispatcher receives cancellation linked from the HTTP request and GraphQL resolver. The adapter checks cancellation before and after the dispatcher await. A canceled invocation is not a rollback promise for business effects already performed. The host owns business/resource lifetimes and concurrency/transaction behavior.
 
+Rate budgets use ASP.NET Core's built-in rate limiter; the adapter adds no limiter of its own. `MapCehpalonGraphQL` returns the endpoint builder, so a host does three things:
+
+- registers `AddRateLimiter`;
+- calls `UseRateLimiter` after routing (implicit or explicit `UseRouting`) and host authentication;
+- calls `RequireRateLimiting(policy)` on the mapped endpoint.
+
+If `UseRateLimiter` runs before routing, the endpoint policy is not applied; only a `GlobalLimiter`, if configured, runs. Set `RejectionStatusCode = 429` explicitly. The framework default is 503. A rejection is an HTTP-level response owned by the host, not a GraphQL error envelope. Its body is empty unless host middleware, such as `OnRejected` or status-code pages, writes one. A rejected request ends before the adapter's method, authentication, media-type and size checks, before body parsing, and before any dispatcher resolution.
+
+The limiter counts HTTP requests, not GraphQL fields. One admitted request can dispatch several aliased fields, up to the cost limits above. Per-field capacity remains the job of `OperationConcurrencyBudget`, whose rejection is an HTTP 200 field error with `operation.capacity_exceeded`.
+
+The adapter's 401 for an unauthenticated request runs inside the endpoint, after the limiter. Give unauthenticated callers their own partition, or reject them before the limiter, so that they cannot use up an authenticated caller's permits. Partition by the authenticated principal or by a tenant claim validated during host authentication. Never partition by caller headers or the request body. Engine tenant authority is resolved later, inside the dispatcher bridge, so it is not available to the limiter. The contract tests use fixed one-permit windows; they make no throughput or fairness claim.
+
 `Tests/GraphQL.ContractTests` uses real loopback Kestrel HTTP with a finite trusted principal fixture. It tests mapping, immutable catalog, validation, safe errors, byte limits, malformed/ambiguous bodies, schema exposure, depth/cost, cancellation and unsupported protocol features. It does not validate real identity tokens, TLS or tenant sources; the separate consumer provides those scoped proofs. Windows local observations and #3's 2026-11-23 closure do not qualify this adapter.
 
 Implementation facts checked against the actual 16.7.1 package XML and compiled APIs: `DisableIntrospection(true)` (the newer online `AllowIntrospection(false)` name is not available in this lock), `AddMaxExecutionDepthRule(8)`, `ModifyCostOptions`, `AllowedBatching.None`, and `MapGraphQLHttp`. Primary documentation: [endpoints](https://chillicream.com/docs/hotchocolate/server/endpoints), [request limits](https://chillicream.com/docs/hotchocolate/security/request-limits), [cost analysis](https://chillicream.com/docs/hotchocolate/security/cost-analysis), [16.7 migration](https://chillicream.com/docs/hotchocolate/migrating/migrate-from-16-6-to-16-7).

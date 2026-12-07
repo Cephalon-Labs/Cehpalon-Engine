@@ -2,14 +2,17 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 using Cehpalon.Engine.Core;
 using Cehpalon.Engine.Transports.Http;
 using Cehpalon.Engine.Transports.GraphQL;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.AspNetCore.RateLimiting;
 
 var checks = new List<object>(); var failed = 0;
 void Assert(bool value, string message = "Assertion failed") { if (!value) throw new Exception(message); }
@@ -610,6 +613,145 @@ async Task CheckCooperativeDeadlineAsync(DeadlineScenario scenario)
     }
 }
 
+const string graphQLRatePolicy = "graphql-rate";
+OperationBinding<Request, Response> rateBinding = new("catalog.rate", _ => null);
+var rateCatalog = new GraphQLOperationCatalog.Builder().AddQuery("catalogItem", rateBinding).Build();
+const string twoAliases = "{left:catalogItem(input:{tenant:\"A\",id:1}){id} right:catalogItem(input:{tenant:\"A\",id:2}){id}}";
+const string oneField = "{catalogItem(input:{tenant:\"A\",id:3}){id}}";
+
+WebApplication BuildRateLimitedGraphQL(RateProbe probe, StrongBox<int> resolutions, Action<RateLimiterOptions>? limiter, bool requireLimiter = true)
+{
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    // The adapter resolves the dispatcher per executed field; a transient registration counts those resolutions.
+    host.Services.AddTransient<ITransportOperationDispatcher>(_ => { Interlocked.Increment(ref resolutions.Value); return probe; });
+    host.Services.AddCehpalonGraphQL(rateCatalog);
+    host.Services.AddRateLimiter(options =>
+    {
+        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+        if (limiter is null) options.AddFixedWindowLimiter(graphQLRatePolicy, OnePermitWindow);
+        else limiter(options);
+    });
+    var app = host.Build();
+    // Trusted fixture principal standing in for host authentication; not a protocol proof.
+    app.Use(async (http, next) =>
+    {
+        if (!http.Request.Headers.ContainsKey("X-Test-Anonymous"))
+        {
+            var user = http.Request.Headers["X-Fixture-User"].ToString();
+            http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, user.Length == 0 ? "alice" : user)], "fixture"));
+        }
+        await next(http);
+    });
+    app.UseRateLimiter();
+    var endpoint = app.MapCehpalonGraphQL();
+    if (requireLimiter) endpoint.RequireRateLimiting(graphQLRatePolicy);
+    return app;
+}
+async Task<(WebApplication App, HttpClient Client)> StartRateLimitedGraphQLAsync(RateProbe probe, StrongBox<int> resolutions,
+    Action<RateLimiterOptions>? limiter = null)
+{
+    var app = BuildRateLimitedGraphQL(probe, resolutions, limiter);
+    using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await app.StartAsync(startup.Token);
+    var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    return (app, new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(address), Timeout = TimeSpan.FromSeconds(15) });
+}
+async Task<(HttpStatusCode Status, string Body)> PostRatedGraphQL(HttpClient rated, string body, string mediaType = "application/json",
+    params (string Name, string Value)[] headers)
+{
+    using var message = new HttpRequestMessage(HttpMethod.Post, "/graphql") { Content = new StringContent(body, Encoding.UTF8, mediaType) };
+    foreach (var (name, value) in headers) message.Headers.TryAddWithoutValidation(name, value);
+    using var response = await rated.SendAsync(message);
+    return (response.StatusCode, await response.Content.ReadAsStringAsync());
+}
+void OnePermitWindow(FixedWindowRateLimiterOptions window)
+{
+    // One permit per hour: the checks never depend on window timing.
+    window.PermitLimit = 1;
+    window.Window = TimeSpan.FromHours(1);
+    window.QueueLimit = 0;
+}
+
+await Check("graphql-rate-limited-mapping-adds-only-limiter-metadata-without-resolving-dispatcher", async () =>
+{
+    var resolutions = new StrongBox<int>();
+    await using var plain = BuildRateLimitedGraphQL(new RateProbe(), resolutions, null, requireLimiter: false);
+    await using var limited = BuildRateLimitedGraphQL(new RateProbe(), resolutions, null);
+    static List<string> Metadata(WebApplication app) => ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints)
+        .Single().Metadata.Select(item => item.GetType().FullName!).ToList();
+    var (before, after) = (Metadata(plain), Metadata(limited));
+    var added = after.ToList();
+    foreach (var type in before) Assert(added.Remove(type), "Limiter mapping dropped endpoint metadata " + type);
+    Assert(added.SequenceEqual([typeof(EnableRateLimitingAttribute).FullName!]), "Unexpected added metadata: " + string.Join(", ", added));
+    var policy = ((IEndpointRouteBuilder)limited).DataSources.SelectMany(source => source.Endpoints).Single()
+        .Metadata.GetMetadata<EnableRateLimitingAttribute>()!.PolicyName;
+    Assert(policy == graphQLRatePolicy && resolutions.Value == 0, $"Policy {policy}; resolutions {resolutions.Value}.");
+});
+
+await Check("graphql-rate-limit-counts-http-requests-not-aliased-field-dispatches", async () =>
+{
+    var probe = new RateProbe();
+    var resolutions = new StrongBox<int>();
+    var (app, rated) = await StartRateLimitedGraphQLAsync(probe, resolutions);
+    await using (app)
+    using (rated)
+    {
+        var admitted = await PostRatedGraphQL(rated, Envelope(twoAliases));
+        using (var document = JsonDocument.Parse(admitted.Body))
+        {
+            var data = document.RootElement.GetProperty("data");
+            Assert(admitted.Status == HttpStatusCode.OK && data.GetProperty("left").GetProperty("id").GetInt32() == 1
+                && data.GetProperty("right").GetProperty("id").GetInt32() == 2, admitted.Body);
+        }
+        // One request permit admitted both aliased field dispatches.
+        Assert(probe.Calls == 2 && Volatile.Read(ref resolutions.Value) == 2, $"Calls {probe.Calls}; resolutions {resolutions.Value}.");
+        // A non-JSON media type would be 415 if the adapter guard ran; 429 shows the limiter rejected first.
+        var unsupported = await PostRatedGraphQL(rated, Envelope(oneField), "text/plain");
+        Assert(unsupported.Status == HttpStatusCode.TooManyRequests, "Rejected unsupported media type: " + unsupported.Status);
+        var valid = await PostRatedGraphQL(rated, Envelope(oneField));
+        // The empty body is ASP.NET's default rejection (no OnRejected), not a GraphQL error envelope.
+        Assert(valid.Status == HttpStatusCode.TooManyRequests && valid.Body.Length == 0, $"Rejected valid request: {valid.Status} {valid.Body}");
+        Assert(probe.Calls == 2 && Volatile.Read(ref resolutions.Value) == 2, "Rejected requests must not resolve or dispatch.");
+    }
+});
+
+// A sample host policy, not Engine behavior: the adapter's own 401 runs after the limiter, so anonymous callers get a separate partition.
+await Check("sample-principal-partition-keeps-anonymous-graphql-requests-out-of-authenticated-permits", async () =>
+{
+    var probe = new RateProbe();
+    var partitions = new ConcurrentQueue<string>();
+    var (app, rated) = await StartRateLimitedGraphQLAsync(probe, new StrongBox<int>(), options => options.AddPolicy(graphQLRatePolicy, http =>
+    {
+        // Partition by the host-authenticated principal; tenant and user headers are caller input, not authority.
+        var key = http.User.Identity?.IsAuthenticated == true ? "user:" + http.User.Identity.Name : "anonymous";
+        partitions.Enqueue(key);
+        return RateLimitPartition.GetFixedWindowLimiter(key, _ =>
+        {
+            var window = new FixedWindowRateLimiterOptions();
+            OnePermitWindow(window);
+            return window;
+        });
+    }));
+    await using (app)
+    using (rated)
+    {
+        var anonymous = await PostRatedGraphQL(rated, Envelope(oneField), headers: ("X-Test-Anonymous", "true"));
+        var anonymousAgain = await PostRatedGraphQL(rated, Envelope(oneField), headers: ("X-Test-Anonymous", "true"));
+        var alice = await PostRatedGraphQL(rated, Envelope(oneField));
+        var spoofed = await PostRatedGraphQL(rated, Envelope(oneField), headers: [("X-Tenant", "B"), ("X-User", "bob"), ("X-Correlation-ID", "fresh")]);
+        var bob = await PostRatedGraphQL(rated, Envelope(oneField), headers: ("X-Fixture-User", "bob"));
+        Assert(anonymous.Status == HttpStatusCode.Unauthorized && anonymousAgain.Status == HttpStatusCode.TooManyRequests
+            && alice.Status == HttpStatusCode.OK && spoofed.Status == HttpStatusCode.TooManyRequests && bob.Status == HttpStatusCode.OK,
+            $"{anonymous.Status}/{anonymousAgain.Status}/{alice.Status}/{spoofed.Status}/{bob.Status}");
+        Assert(probe.Calls == 2, "Only the two admitted principals dispatch: " + probe.Calls);
+        // The partition callback may run more than once per request, so compare the distinct keys.
+        var keys = partitions.Distinct().Order(StringComparer.Ordinal).ToArray();
+        Assert(keys.SequenceEqual(["anonymous", "user:alice", "user:bob"]), "Partitions: " + string.Join(", ", keys));
+    }
+});
+
 void AssertFieldError((HttpStatusCode Status, string Body) response, string alias, string code, string message)
 {
     var (status, body) = response;
@@ -933,4 +1075,17 @@ public sealed class UnknownLengthContent : HttpContent
     public UnknownLengthContent(string body){_bytes=Encoding.UTF8.GetBytes(body);Headers.ContentType=new MediaTypeHeaderValue("application/json");}
     protected override bool TryComputeLength(out long length){length=0;return false;}
     protected override Task SerializeToStreamAsync(Stream stream,TransportContext? context)=>stream.WriteAsync(_bytes).AsTask();
+}
+
+public sealed class RateProbe : ITransportOperationDispatcher
+{
+    private int calls;
+    public int Calls => Volatile.Read(ref calls);
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext, string operationId,
+        TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
+    {
+        Interlocked.Increment(ref calls);
+        var input = (Request)(object)request!;
+        return ValueTask.FromResult(OperationResult<TResponse>.Success((TResponse)(object)new Response(input.Tenant, input.Id, "rated")));
+    }
 }
