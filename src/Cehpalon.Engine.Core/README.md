@@ -121,10 +121,10 @@ and `span_id` together. `ToFields` returns them in that order. Severity is
 `warn` for `unknown`, which appears only for an undefined enum value.
 
 The host supplies the UTC observation time and decides whether the IDs may be
-logged. Pass `includeCorrelation: false` unless the host has applied its
+logged; it also formats the timestamp. Pass `includeCorrelation: false` unless the host has applied its
 trust policy to the request context; the projection cannot tell. It omits both
-IDs when either is absent or all zero. A non-UTC timestamp or a negative
-duration rejects the record and returns null. The record has no message text,
+IDs when either is absent or all zero. A non-UTC or unset (`default`)
+timestamp, or a negative duration, rejects the record and returns null. The record has no message text,
 tenant, identity, payload, operation ID, caller correlation or exception data.
 
 The projection writes, buffers and exports nothing; the host owns the logger,

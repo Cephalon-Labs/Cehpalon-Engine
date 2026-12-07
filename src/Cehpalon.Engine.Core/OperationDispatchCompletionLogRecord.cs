@@ -27,7 +27,8 @@ public sealed class OperationDispatchCompletionLogRecord
     /// <summary>Always <see cref="OperationDispatchCompletion.EventName"/>.</summary>
     public string EventName => OperationDispatchCompletion.EventName;
 
-    /// <summary>The host-supplied UTC time at which the host observed the completion.</summary>
+    /// <summary>The host-supplied UTC time at which the host observed the completion. Text formatting
+    /// belongs to the host's encoder.</summary>
     public DateTimeOffset TimestampUtc { get; }
 
     /// <summary><c>info</c> for success, failure or canceled; <c>error</c> for fault; <c>warn</c> for unknown.</summary>
@@ -48,7 +49,8 @@ public sealed class OperationDispatchCompletionLogRecord
 
     /// <summary>Project a completion, or return null when a required field cannot be produced.</summary>
     /// <param name="completion">The record received by a dispatcher completion callback.</param>
-    /// <param name="timestampUtc">The host's observation time. A nonzero offset rejects the record.</param>
+    /// <param name="timestampUtc">The host's observation time. A nonzero offset or the unset default value
+    /// rejects the record; any other value is the host's responsibility.</param>
     /// <param name="includeCorrelation">The host's boundary decision that these IDs may be logged. Pass false
     /// unless the host has applied its trust policy to the context the IDs came from; this method cannot tell.</param>
     /// <remarks>A negative duration rejects the record. When correlation is not permitted, or either ID is
@@ -56,7 +58,8 @@ public sealed class OperationDispatchCompletionLogRecord
     public static OperationDispatchCompletionLogRecord? ProjectOrNull(
         OperationDispatchCompletion completion, DateTimeOffset timestampUtc, bool includeCorrelation)
     {
-        if (timestampUtc.Offset != TimeSpan.Zero || completion.Duration < TimeSpan.Zero) return null;
+        if (timestampUtc == default || timestampUtc.Offset != TimeSpan.Zero || completion.Duration < TimeSpan.Zero)
+            return null;
 
         var (outcome, severity) = completion.Outcome switch
         {
@@ -82,7 +85,7 @@ public sealed class OperationDispatchCompletionLogRecord
     /// <summary>A new snapshot of the populated fields in <see cref="FieldNames"/> order.</summary>
     public IReadOnlyList<KeyValuePair<string, object>> ToFields()
     {
-        var fields = new List<KeyValuePair<string, object>>(TraceId is null ? 5 : 7)
+        var fields = new List<KeyValuePair<string, object>>(SpanId is null ? 5 : 7)
         {
             new("event_name", EventName),
             new("timestamp_utc", TimestampUtc),
@@ -90,7 +93,7 @@ public sealed class OperationDispatchCompletionLogRecord
             new("outcome", Outcome),
             new("duration_ms", DurationMs)
         };
-        if (TraceId is not null && SpanId is not null)
+        if (TraceId is not null && SpanId is not null) // Set together by ProjectOrNull.
         {
             fields.Add(new("trace_id", TraceId));
             fields.Add(new("span_id", SpanId));

@@ -1080,6 +1080,8 @@ await Check("completion-log-maps-each-outcome-to-a-fixed-severity", () => Sync((
         var record = ProjectLog(LogCompletion(outcome));
         Assert(record.Outcome == name && record.Severity == severity, $"{outcome}: {record.Outcome}/{record.Severity}");
         Assert(record.EventName == OperationDispatchCompletion.EventName);
+        var fields = record.ToFields();
+        Assert((string)fields[2].Value == severity && (string)fields[3].Value == name, $"{outcome}: fields differ");
     }
 }));
 
@@ -1091,6 +1093,19 @@ await Check("completion-log-exposes-only-allowlisted-fields", () => Sync(() =>
     Assert(instance.Select(property => property.Name).Order(StringComparer.Ordinal).SequenceEqual(new[]
         { "DurationMs", "EventName", "Outcome", "Severity", "SpanId", "TimestampUtc", "TraceId" }));
     Assert(instance.All(property => property.SetMethod is null), "Record properties must be get-only.");
+    const System.Reflection.BindingFlags publicMembers = System.Reflection.BindingFlags.Public |
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.DeclaredOnly;
+    Assert(type.GetFields(publicMembers).Length == 0 && type.GetEvents(publicMembers).Length == 0 &&
+        type.GetNestedTypes().Length == 0, "The record must not expose fields, events or nested types.");
+    var members = type.GetMembers(publicMembers).Select(member => member.MemberType + " " + member.Name)
+        .Order(StringComparer.Ordinal).ToArray();
+    Assert(members.SequenceEqual(new[]
+    {
+        "Method ProjectOrNull", "Method ToFields", "Method get_DurationMs", "Method get_EventName", "Method get_FieldNames",
+        "Method get_Outcome", "Method get_Severity", "Method get_SpanId", "Method get_TimestampUtc", "Method get_TraceId",
+        "Property DurationMs", "Property EventName", "Property FieldNames", "Property Outcome", "Property Severity",
+        "Property SpanId", "Property TimestampUtc", "Property TraceId"
+    }.Order(StringComparer.Ordinal)), "Public surface: " + string.Join(", ", members));
     Assert(OperationDispatchCompletionLogRecord.FieldNames.SequenceEqual(new[]
         { "event_name", "timestamp_utc", "severity", "outcome", "duration_ms", "trace_id", "span_id" }));
     Assert(OperationDispatchCompletionLogRecord.FieldNames is not string[], "The field-name list must not be a mutable array.");
@@ -1144,6 +1159,10 @@ await Check("completion-log-rejects-records-with-invalid-required-fields", () =>
     foreach (var duration in new[] { TimeSpan.FromTicks(-1), TimeSpan.MinValue })
         Assert(OperationDispatchCompletionLogRecord.ProjectOrNull(LogCompletion(OperationDispatchOutcome.Success, logTraceId, logSpanId, duration),
             logTime, true) is null, "A negative duration must reject the record.");
+    Assert(OperationDispatchCompletionLogRecord.ProjectOrNull(valid, default, true) is null,
+        "An unset timestamp must reject the record.");
+    var latest = OperationDispatchCompletionLogRecord.ProjectOrNull(valid, DateTimeOffset.MaxValue, true);
+    Assert(latest?.TimestampUtc == DateTimeOffset.MaxValue, "Other UTC values are the host's responsibility.");
     Assert(ProjectLog(LogCompletion(OperationDispatchOutcome.Success, duration: TimeSpan.Zero)).DurationMs == 0d);
     var tick = ProjectLog(LogCompletion(OperationDispatchOutcome.Success, duration: TimeSpan.FromTicks(1))).DurationMs;
     Assert(tick == 0.0001d && double.IsFinite(tick));
@@ -1174,7 +1193,8 @@ await Check("completion-log-projects-live-dispatch-without-private-context", asy
         Assert((await dispatcher.DispatchAsync<int, int>("test.run", 6, privateContext)).Value == 6);
         Assert(records.Count == 3 && records.All(record => record is not null));
         Assert(records[0]!.TraceId == activity.TraceId.ToHexString() && records[0]!.SpanId == activity.SpanId.ToHexString());
-        Assert(records[1]!.Outcome == "failure" && records[1]!.TraceId == records[0]!.TraceId);
+        Assert(records.Select(record => record!.Outcome).SequenceEqual(new[] { "success", "failure", "success" }));
+        Assert(records[1]!.TraceId == records[0]!.TraceId);
         Assert(records[2]!.TraceId is null && records[2]!.SpanId is null);
     }
     var rendered = string.Join("|", records.SelectMany(record => record!.ToFields())
