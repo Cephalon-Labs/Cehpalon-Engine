@@ -8,7 +8,21 @@ Requests require POST, `application/json` with optional UTF-8 charset, no conten
 
 Success is HTTP200 and a typed JSON value. Intentional failures use ProblemDetails-compatible objects with top-level `code`: `access.denied`403 with fixed generic message; `validation.failed`400; `resource.not_found`404; `resource.conflict`409; `operation.capacity_exceeded`503 and `operation.deadline_exceeded`504, each with a fixed generic message; `internal.error`500; other intentional business failures422. Business error messages other than denial must be safe for their audience, as required by Core. Protocol failures use401/405/413/415. Actual client cancellation propagates `RequestAborted` without writing an error payload; an unrelated `OperationCanceledException` is a safe server fault. GraphQL can preserve the same operation/error semantics while retaining its protocol's response/status rules.
 
-Rate budgets use ASP.NET Core's built-in rate limiter; the adapter adds no limiter of its own. `MapOperation` returns the endpoint builder, so a host registers `AddRateLimiter`, adds `UseRateLimiter` after authentication and authorization, and calls `RequireRateLimiting(policy)` on the mapped operation. A rejected request receives the limiter's status, such as 429, before the adapter reads the body or resolves the dispatcher. Partition by the host-authenticated principal or by tenant authority that the host resolved, never by caller headers. This is a request-rate admission at the HTTP boundary. It is separate from `OperationConcurrencyBudget` (503), which holds capacity through handler cleanup. The contract tests use fixed one-permit windows; they make no throughput or fairness claim.
+Rate budgets use ASP.NET Core's built-in rate limiter; the adapter adds no limiter of its own. `MapOperation` returns the endpoint builder, so a host does three things:
+
+- registers `AddRateLimiter`;
+- calls `UseRateLimiter` after routing (implicit or explicit `UseRouting`), `UseAuthentication` and `UseAuthorization`;
+- calls `RequireRateLimiting(policy)` on the mapped operation.
+
+If `UseRateLimiter` runs before routing, it sees no endpoint policy and admits every request.
+
+Set `RejectionStatusCode = 429` explicitly. The framework default is 503, which clients cannot tell apart from `operation.capacity_exceeded`. The rejection is owned by the host and is not part of the adapter's problem-envelope contract. The body is empty unless the host's `OnRejected` writes one.
+
+A rejected request ends before the adapter reads the body, validates it or resolves the dispatcher. Placed after authorization, the limiter is not applied to unauthenticated requests, which the endpoint rejects anyway.
+
+Partition by the authenticated principal or by a tenant claim validated during host authentication. Never partition by caller headers or the request body. Engine tenant authority is resolved later, inside the dispatcher bridge, so it is not available to the limiter.
+
+This is a request-rate admission at the HTTP boundary. It is separate from `OperationConcurrencyBudget` (503), which holds capacity through handler cleanup. The contract tests use fixed one-permit windows; they make no throughput or fairness claim.
 
 These bounded contracts do not establish production authentication, reverse-proxy/body-decompression safety, AOT, transport/provider throughput, deployment or supported-Windows qualification. Host-level tenant, disabled-module and real-network behavior require separate consumer evidence.
 

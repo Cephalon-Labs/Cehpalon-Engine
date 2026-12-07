@@ -26,4 +26,10 @@ dotnet Tests/Http.ContractTests/bin/Release/net11.0/Http.ContractTests.dll --out
 
 The JSON report and process exit code retain each check and any failure.
 
-Three rate-budget checks use ASP.NET Core's built-in limiter on a mapped operation. Mapping keeps the authorization metadata and adds only the limiter policy, without resolving a dispatcher. Over loopback, a one-permit fixed window admits the first request. Invalid JSON is then rejected with 429 rather than 400, which shows that the limiter runs before the adapter reads the body. A second valid request also receives 429 with an empty body and is never dispatched. A policy partitioned by the fixture-authenticated principal gives `alice` and `bob` separate permits. Tenant, user and correlation headers neither create a new partition nor grant extra permits. The one-hour window removes any timing dependence. The fixture principal is not a protocol authentication proof.
+Three rate-budget checks use ASP.NET Core's built-in limiter on a mapped operation:
+
+- Mapping keeps the authorization metadata and adds only the limiter policy. A counting transient dispatcher registration shows that mapping and endpoint enumeration resolve no dispatcher.
+- Over loopback, with an explicit 429 rejection code, a one-permit fixed window admits the first request. Invalid JSON is then rejected with 429 rather than 400, so the limiter runs before the adapter reads the body. A second valid request also receives 429. Its empty body is ASP.NET's default rejection. The dispatcher is resolved and called only once.
+- A sample host policy, partitioned by the fixture-authenticated principal, gives `alice` and `bob` separate permits. Tenant, user and correlation headers neither create a new partition nor grant extra permits. This shows that the composition works; it is not Engine behavior.
+
+The one-hour window removes any timing dependence. The fixture principal is not a protocol authentication proof.

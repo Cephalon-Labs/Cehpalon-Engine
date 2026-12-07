@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
@@ -760,13 +761,15 @@ await Check("response-schema-preserves-root-null-supported-by-actual-success-ser
 
 // Rate budgets use ASP.NET's built-in rate limiter on the mapped endpoint; the adapter adds no limiter of its own.
 const string ratePolicy = "operation-rate";
-async Task<(WebApplication App, HttpClient Client)> StartRateLimitedAsync(Probe probe, Action<RateLimiterOptions> limiter)
+async Task<(WebApplication App, HttpClient Client)> StartRateLimitedAsync(Probe probe, StrongBox<int> resolutions,
+    Action<RateLimiterOptions> limiter)
 {
     var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
     builder.Logging.ClearProviders();
     builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
     builder.Services.AddAuthorization();
-    builder.Services.AddSingleton<ITransportOperationDispatcher>(probe);
+    // Transient registration counts every dispatcher resolution made by the adapter.
+    builder.Services.AddTransient<ITransportOperationDispatcher>(_ => { Interlocked.Increment(ref resolutions.Value); return probe; });
     builder.Services.AddRateLimiter(options =>
     {
         options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
@@ -805,6 +808,8 @@ await Check("rate-limited-mapping-keeps-authorization-and-adds-only-limiter-meta
 {
     var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
     builder.Services.AddAuthorization();
+    var resolutions = 0;
+    builder.Services.AddTransient<ITransportOperationDispatcher>(_ => { resolutions++; return new Probe(); });
     builder.Services.AddRateLimiter(options => options.AddFixedWindowLimiter(ratePolicy, SingleWindow));
     await using var app = builder.Build();
     app.MapOperation("/rated", binding).RequireRateLimiting(ratePolicy);
@@ -812,13 +817,15 @@ await Check("rate-limited-mapping-keeps-authorization-and-adds-only-limiter-meta
     Assert(endpoint.Metadata.GetMetadata<IAuthorizeData>() is not null, "Authorization metadata must remain.");
     Assert(endpoint.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName == ratePolicy);
     Assert(endpoint.Metadata.GetMetadata<HttpMethodMetadata>()?.HttpMethods.SequenceEqual(["POST"]) == true);
-    Assert(!app.Services.GetServices<ITransportOperationDispatcher>().Any(), "Mapping must not resolve a dispatcher.");
+    Assert(resolutions == 0, "Mapping and endpoint enumeration must not resolve a dispatcher.");
 });
 
 await Check("rate-limit-rejection-returns-429-before-body-validation-and-dispatch", async () =>
 {
     var probe = new Probe();
-    var (app, client) = await StartRateLimitedAsync(probe, options => options.AddFixedWindowLimiter(ratePolicy, SingleWindow));
+    var resolutions = new StrongBox<int>();
+    var (app, client) = await StartRateLimitedAsync(probe, resolutions,
+        options => options.AddFixedWindowLimiter(ratePolicy, SingleWindow));
     await using (app)
     using (client)
     {
@@ -829,17 +836,20 @@ await Check("rate-limit-rejection-returns-429-before-body-validation-and-dispatc
         Assert(invalid.StatusCode == HttpStatusCode.TooManyRequests, "Rejected invalid request: " + invalid.StatusCode);
         using var valid = await PostRated(client, "{\"tenant\":\"A\",\"id\":2}");
         var body = await valid.Content.ReadAsStringAsync();
+        // The empty body is ASP.NET's default rejection (no OnRejected), not an adapter problem envelope.
         Assert(valid.StatusCode == HttpStatusCode.TooManyRequests && body.Length == 0, $"Rejected valid request: {valid.StatusCode} {body}");
         Assert(probe.Calls == 1 && probe.LastInput == new Input("A", 1), "Rejected requests must not dispatch.");
+        Assert(Volatile.Read(ref resolutions.Value) == 1, "Rejected requests must not resolve the dispatcher: " + resolutions.Value);
         await app.StopAsync();
     }
 });
 
-await Check("rate-limit-partition-uses-authenticated-principal-not-caller-headers", async () =>
+// A sample host policy, not Engine behavior: it shows a principal-keyed partition composing with MapOperation.
+await Check("sample-principal-partition-policy-ignores-caller-headers", async () =>
 {
     var probe = new Probe();
     var partitions = new ConcurrentQueue<string>();
-    var (app, client) = await StartRateLimitedAsync(probe, options => options.AddPolicy(ratePolicy, http =>
+    var (app, client) = await StartRateLimitedAsync(probe, new StrongBox<int>(), options => options.AddPolicy(ratePolicy, http =>
     {
         // Partition by the host-authenticated principal; tenant and user headers are caller input, not authority.
         var key = http.User.Identity?.IsAuthenticated == true ? http.User.Identity.Name ?? "" : "";
