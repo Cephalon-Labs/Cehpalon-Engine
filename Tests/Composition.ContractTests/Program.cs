@@ -501,7 +501,7 @@ foreach (var test in cases)
     catch (Exception error) { failed++; results.Add(new { name = test.Name, passed = false, error = error.ToString() }); }
 }
 var report = new { observed_at_utc = DateTimeOffset.UtcNow, framework = RuntimeInformation.FrameworkDescription, os = RuntimeInformation.OSDescription,
-    scope = "BCL Composition compiler/activation component fixtures only. Recorder API/GraphQL/Worker labels are not real hosts, transport/provider/tenant/E2E/benchmark/production proof. Windows is observational; #3 remains Blocked.",
+    scope = "BCL Composition compiler/activation component fixtures only. Recorder API/GraphQL/Worker labels are not real hosts, transport/provider/tenant/E2E/benchmark/production proof. Windows is observational. #3 (.NET 11 GA SDK/provider compatibility) closed on 2026-11-23 without qualifying these fixtures; maturity remains M0.",
     passed = cases.Count - failed, failed, total = cases.Count, results };
 var output = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
 var destination = args.FirstOrDefault(x => x.StartsWith("--output="))?[9..];

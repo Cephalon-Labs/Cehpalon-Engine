@@ -13,4 +13,4 @@ The first experimental implementation slices are:
 
 Tenancy also exposes opt-in required audit persistence and a checked tenant-history reader. Consumers supply durable stores and retention/access policies; the framework never automatically logs raw tokens, bodies or exception messages.
 
-These are bounded components, not full W1 feature acceptance or certified transports/providers. All umbrella features remain M0; #3 supported-Windows qualification remains Blocked. Real identity/tenant provider adapters and broader profiles require their own implementation and conformance evidence.
+These are bounded components, not full W1 feature acceptance or certified transports/providers. All umbrella features remain M0; #3 (.NET 11 GA SDK/provider compatibility) closed on 2026-11-23 without qualifying these components. Real identity/tenant provider adapters and broader profiles require their own implementation and conformance evidence.

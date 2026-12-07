@@ -60,8 +60,8 @@ objects, tenant identity, business logic, or authorization decisions.
 
 The analyzer's dependency graph is compiler-only (`PrivateAssets=all`); the tested
 consumer runtime graph contains Core and the consumer only. This is not a trimming,
-NativeAOT, packaging, every-IDE/compiler-version or production claim. #3 remains
-Blocked pending listed-supported Windows qualification. All runtime feature
+NativeAOT, packaging, every-IDE/compiler-version or production claim. #3 closed
+on 2026-11-23 without qualifying this generator. All runtime feature
 maturity and broader release gates remain scoped by the program's current Docs.
 
 See [contract tests](../../Tests/CodeGeneration.ContractTests/README.md) and the

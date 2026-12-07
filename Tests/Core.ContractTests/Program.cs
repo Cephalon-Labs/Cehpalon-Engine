@@ -837,6 +837,69 @@ await Check("operation-deadline-caller-cancellation-reaches-linked-token", async
         }, caller.Token).AsTask().WaitAsync(deadlineWatchdog));
     Assert(error.CancellationToken == caller.Token && clock.Timer?.Disposed == true);
 });
+foreach (var cancelPeer in new[] { false, true })
+    await Check(cancelPeer ? "operation-deadline-shared-policy-preserves-peer-caller-cancellation" :
+        "operation-deadline-shared-policy-preserves-peer-success", async () =>
+    {
+        var clock = new DeadlineTestClock();
+        var deadline = new OperationDeadline(shortDeadline, clock);
+        using var peerCaller = new CancellationTokenSource();
+        var firstEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var peerEntered = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePeer = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var expectedPeer = OperationResult<int>.Success(2);
+
+        Task<OperationResult<int>> Start(TaskCompletionSource<CancellationToken> entered, TaskCompletionSource release,
+            OperationResult<int> result, CancellationToken callerToken = default) => Task.Run(async () =>
+            await deadline.ExecuteAsync(async token =>
+            {
+                entered.SetResult(token);
+                await release.Task;
+                token.ThrowIfCancellationRequested();
+                return result;
+            }, callerToken));
+
+        var first = Start(firstEntered, releaseFirst, OperationResult<int>.Success(1));
+        try
+        {
+            // Capture timer ownership before scheduling the peer; both operations stay gated.
+            var firstToken = await firstEntered.Task.WaitAsync(deadlineWatchdog);
+            var firstTimer = clock.Timers.Single();
+            var peer = Start(peerEntered, releasePeer, expectedPeer, peerCaller.Token);
+            var peerToken = await peerEntered.Task.WaitAsync(deadlineWatchdog);
+            Assert(clock.Timers.Count == 2, "Each call must create its own timer.");
+            var peerTimer = clock.Timers[1];
+            Assert(firstToken != peerToken && !firstToken.IsCancellationRequested && !peerToken.IsCancellationRequested);
+            Assert(!first.IsCompleted && !peer.IsCompleted && !firstTimer.Disposed && !peerTimer.Disposed);
+
+            firstTimer.Fire();
+            Assert(firstToken.IsCancellationRequested && !peerToken.IsCancellationRequested,
+                "Firing the first timer must cancel only the first operation.");
+            releaseFirst.SetResult();
+            AssertDeadlineFailure(await first.WaitAsync(deadlineWatchdog));
+            Assert(!peerToken.IsCancellationRequested && !peer.IsCompleted && !peerTimer.Disposed,
+                "Finishing the expired call must leave the peer and its timer active.");
+
+            if (cancelPeer) peerCaller.Cancel();
+            Assert(peerToken.IsCancellationRequested == cancelPeer);
+            releasePeer.SetResult();
+            if (cancelPeer)
+            {
+                var error = await ThrowsAsync<OperationCanceledException>(() => peer.WaitAsync(deadlineWatchdog));
+                Assert(error.CancellationToken == peerCaller.Token);
+            }
+            else
+                Assert(ReferenceEquals(await peer.WaitAsync(deadlineWatchdog), expectedPeer));
+            Assert(clock.Timers.Count == 2 && firstTimer.DisposeCalls == 1 && peerTimer.DisposeCalls == 1,
+                "Both calls must dispose their own timers exactly once.");
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+            releasePeer.TrySetResult();
+        }
+    });
 await Check("operation-deadline-caller-cancellation-wins-after-expiry", async () =>
 {
     using var caller = new CancellationTokenSource();
@@ -1028,20 +1091,28 @@ sealed class AsyncHandler(Func<ValueTask> cleanup) : IOperationHandler<int, int>
 
 sealed class DeadlineTestClock : TimeProvider
 {
-    public ProbeTimer? Timer { get; private set; }
+    private readonly List<ProbeTimer> timers = [];
+    public IReadOnlyList<ProbeTimer> Timers => timers;
+    public ProbeTimer? Timer => timers.Count == 0 ? null : timers[^1];
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
-        => Timer = new ProbeTimer(callback, state, dueTime);
+    {
+        var timer = new ProbeTimer(callback, state, dueTime);
+        timers.Add(timer);
+        return timer;
+    }
 
     public void Expire() => (Timer ?? throw new InvalidOperationException("No deadline timer was created.")).Fire();
 
     public sealed class ProbeTimer(TimerCallback callback, object? state, TimeSpan dueTime) : ITimer
     {
+        private int disposeCalls;
         public TimeSpan DueTime { get; } = dueTime;
-        public bool Disposed { get; private set; }
+        public int DisposeCalls => Volatile.Read(ref disposeCalls);
+        public bool Disposed => DisposeCalls != 0;
         public void Fire() { if (!Disposed) callback(state); }
         public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
-        public void Dispose() => Disposed = true;
+        public void Dispose() => Interlocked.Increment(ref disposeCalls);
         public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
     }
 }

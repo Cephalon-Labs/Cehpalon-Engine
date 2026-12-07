@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Security.Claims;
@@ -79,6 +80,39 @@ await Check("valid-request-shares-binding-and-server-correlation", async () =>
     Assert(context.Response.StatusCode == 200 && probe.Calls == 1 && probe.LastInput == new Input("A", 1));
     Assert(probe.LastOperation == "catalog.get" && probe.LastContext?.CorrelationId == "server-correlation");
     Assert(probe.LastContext!.Metadata.Count == 0 && Body(context) == "{\"label\":\"allowed\"}");
+});
+await Check("host-correlation-identifier-preserves-valid-and-repairs-invalid", async () =>
+{
+    var atLimit = new string('A', 255) + "z";
+    foreach (var (name, hostId, preserve) in new[]
+    {
+        ("256 characters", atLimit, true),
+        ("257 characters", atLimit + "!", false),
+        ("whitespace", " \t ", false)
+    })
+    {
+        var invocations = new List<(Input Request, string CorrelationId)>();
+        var registry = new OperationRegistryBuilder().Register<Input, Output>(binding.OperationId,
+            () => new HostCorrelationHandler((request, correlationId) => invocations.Add((request, correlationId)))).Build();
+        using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(
+            new CoreDispatchBridge(new OperationDispatcher(registry))).BuildServiceProvider();
+        var context = Context();
+        context.TraceIdentifier = hostId;
+        context.RequestServices = services;
+        using var requestBody = context.Request.Body;
+        using var responseBody = context.Response.Body;
+
+        await OperationHttpAdapter.ExecuteAsync(context, binding);
+
+        Assert(invocations.Count == 1, $"{name}: expected one registered handler invocation, got {invocations.Count}.");
+        var (input, observedId) = invocations[0];
+        Assert(input == new Input("A", 1), $"{name}: the handler did not receive the typed request.");
+        Assert(preserve ? observedId == hostId : Guid.TryParseExact(observedId, "N", out _),
+            $"{name}: the handler should receive {(preserve ? "the original host identifier" : "a GUID in N format")}.");
+        Assert(context.Response.StatusCode == StatusCodes.Status200OK &&
+            context.Response.ContentType == "application/json; charset=utf-8" && Body(context) == "{\"label\":\"host correlation accepted\"}",
+            $"{name}: expected typed HTTP 200 JSON, got {context.Response.StatusCode} {context.Response.ContentType}: {Body(context)}");
+    }
 });
 await Check("validation-fails-before-dispatch-and-redacts-validator-message", async () =>
 {
@@ -249,6 +283,69 @@ await Check("unexpected-fault-is-safe-internal-error", async () =>
     await OperationHttpAdapter.ExecuteAsync(context, binding);
     Assert(context.Response.StatusCode == 500 && Body(context).Contains("internal.error") && !Body(context).Contains("private"));
 });
+await Check("registered-cleanup-fault-is-observed-before-http-problem", async () =>
+{
+    var watchdog = TimeSpan.FromSeconds(15);
+    const string successLabel = "unpublished handler success";
+    const string faultDetail = "private registered cleanup fault";
+    var disposing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var releaseDisposal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var completions = new ConcurrentQueue<(int Order, OperationDispatchCompletion Record)>();
+    var factoryCalls = 0;
+    var disposalAttempts = 0;
+    var order = 0;
+    var faultOrder = 0;
+    var firstWriteOrder = 0;
+
+    var registry = new OperationRegistryBuilder().Register<Input, Output>(binding.OperationId, () =>
+    {
+        Interlocked.Increment(ref factoryCalls);
+        return new CleanupFaultHandler(successLabel, async () =>
+        {
+            Interlocked.Increment(ref disposalAttempts);
+            disposing.TrySetResult();
+            await releaseDisposal.Task.WaitAsync(watchdog);
+            faultOrder = Interlocked.Increment(ref order);
+            throw new InvalidOperationException(faultDetail);
+        });
+    }).Build();
+    var dispatcher = new OperationDispatcher(registry,
+        record => completions.Enqueue((Interlocked.Increment(ref order), record)));
+    using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(
+        new CoreDispatchBridge(dispatcher)).BuildServiceProvider();
+    var context = Context();
+    context.RequestServices = services;
+    using var requestBody = context.Request.Body;
+    using var originalResponseBody = context.Response.Body;
+    using var responseBody = new ResponseWriteProbe(() =>
+        Interlocked.CompareExchange(ref firstWriteOrder, Interlocked.Increment(ref order), 0));
+    context.Response.Body = responseBody;
+
+    var execution = OperationHttpAdapter.ExecuteAsync(context, binding);
+    try
+    {
+        await disposing.Task.WaitAsync(watchdog);
+        Assert(completions.IsEmpty, "No completion may be observed while disposal is held.");
+        Assert(!execution.IsCompleted && context.Response.ContentType is null &&
+            responseBody.WriteAttempts == 0 && responseBody.Length == 0,
+            "HTTP must not respond or attempt a body write while disposal is held.");
+    }
+    finally
+    {
+        releaseDisposal.TrySetResult();
+        await execution.WaitAsync(watchdog);
+    }
+
+    Assert(factoryCalls == 1 && disposalAttempts == 1, "Expected one factory call and one disposal attempt.");
+    var observed = completions.ToArray();
+    Assert(observed.Length == 1 && observed[0].Record.Outcome == OperationDispatchOutcome.Fault,
+        "Expected exactly one Fault completion from registered dispatch.");
+    Assert(faultOrder > 0 && faultOrder < observed[0].Order && observed[0].Order < firstWriteOrder,
+        "The disposal fault must precede completion observation, which must precede the first body write.");
+    AssertProblem(context, StatusCodes.Status500InternalServerError, "internal.error", "An internal error occurred.");
+    var body = Body(context);
+    Assert(!body.Contains(successLabel, StringComparison.Ordinal) && !body.Contains(faultDetail, StringComparison.Ordinal), body);
+});
 await Check("trusted-validator-fault-is-not-client-validation-error", async () =>
 {
     var probe = new Probe();
@@ -278,6 +375,42 @@ await Check("request-cancellation-token-reaches-dispatch-and-propagates", async 
     try { await OperationHttpAdapter.ExecuteAsync(context, binding); throw new Exception("cancellation swallowed"); }
     catch (OperationCanceledException) { }
     Assert(probe.LastToken == source.Token && probe.Calls == 1 && Body(context) == "");
+});
+await Check("caller-abort-suppresses-late-success-without-response", async () =>
+{
+    var watchdog = TimeSpan.FromSeconds(15); // Bounds a hung fixture; it does not drive caller cancellation.
+    using var caller = new CancellationTokenSource();
+    var dispatcher = new LateSuccessDispatcher();
+    using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(dispatcher).BuildServiceProvider();
+    var context = Context();
+    context.RequestServices = services;
+    context.RequestAborted = caller.Token;
+    using var requestBody = context.Request.Body;
+    using var originalResponseBody = context.Response.Body;
+    using var responseBody = new ResponseWriteProbe();
+    context.Response.Body = responseBody;
+
+    var execution = OperationHttpAdapter.ExecuteAsync(context, binding);
+    try
+    {
+        var token = await dispatcher.Entered.Task.WaitAsync(watchdog);
+        Assert(token == caller.Token && !token.IsCancellationRequested && !execution.IsCompleted,
+            "Dispatch must be pending with the live caller token before abort.");
+        caller.Cancel();
+        dispatcher.Release();
+
+        try { await execution.WaitAsync(watchdog); throw new InvalidOperationException("Caller cancellation was swallowed."); }
+        catch (OperationCanceledException error) { Assert(error.CancellationToken == caller.Token, "Expected the original caller token."); }
+        Assert(dispatcher.Calls == 1 && dispatcher.Completion.IsCompletedSuccessfully, "Dispatch must return normally exactly once.");
+        Assert(context.Response.ContentType is null && responseBody.WriteAttempts == 0 && responseBody.Length == 0,
+            "The adapter must not set a content type or attempt to write a response after caller abort.");
+    }
+    finally
+    {
+        dispatcher.Release();
+        try { await Task.WhenAll(execution, dispatcher.Completion).WaitAsync(watchdog); }
+        catch (OperationCanceledException error) when (caller.IsCancellationRequested && error.CancellationToken == caller.Token) { }
+    }
 });
 await Check("pre-cancelled-request-does-zero-work", async () =>
 {
@@ -354,6 +487,178 @@ await Check("operation-deadline-request-returns-redacted-504-problem", async () 
         !body.Contains("private"), body);
     await app.StopAsync();
 });
+
+await Check("cooperative-operation-deadline-joins-handler-cleanup-before-returning-504", () =>
+    CheckCooperativeDeadlineAsync(expire: true));
+await Check("caller-abort-through-operation-deadline-propagates-original-token-without-response", () =>
+    CheckCooperativeDeadlineAsync(expire: false));
+await Check("operation-deadline-keeps-http-capacity-until-cleanup-and-allows-a-fresh-request", () =>
+    CheckCooperativeDeadlineAsync(expire: true, useBudget: true));
+await Check("operation-deadline-during-http-cleanup-preserves-success", async () =>
+{
+    var watchdog = TimeSpan.FromSeconds(15);
+    using var caller = new CancellationTokenSource();
+    var clock = new ManualDeadlineClock();
+    var deadline = new OperationDeadline(TimeSpan.FromMinutes(1), clock);
+    var handler = new GatedSuccessHandler(watchdog);
+    var registry = new OperationRegistryBuilder()
+        .Register<Input, Output>(binding.OperationId, () => handler).Build();
+    using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(
+        new DeadlineBridge(new OperationDispatcher(registry), deadline, budget: null)).BuildServiceProvider();
+
+    var context = Context();
+    context.RequestServices = services;
+    context.RequestAborted = caller.Token;
+    using var requestBody = context.Request.Body;
+    using var originalResponseBody = context.Response.Body;
+    using var responseBody = new CleanupCheckedResponse(() => handler.Disposals == 1);
+    context.Response.Body = responseBody;
+
+    var execution = OperationHttpAdapter.ExecuteAsync(context, binding);
+    try
+    {
+        // Core only enters disposal after the handler has returned its typed success.
+        var linked = await handler.Disposing.Task.WaitAsync(watchdog);
+        Assert(linked.CanBeCanceled && linked != context.RequestAborted && !linked.IsCancellationRequested,
+            "Disposal must start with a live linked operation token.");
+        clock.Expire();
+        Assert(linked.IsCancellationRequested, "The private timer must cancel the linked operation token during disposal.");
+        Assert(context.RequestAborted == caller.Token && !context.RequestAborted.IsCancellationRequested,
+            "Private expiry must leave the original HTTP request-abort token live.");
+        Assert(handler.Disposals == 0 && !execution.IsCompleted && context.Response.ContentType is null &&
+            responseBody.WriteAttempts == 0 && responseBody.Length == 0,
+            "The adapter must not finish, set a content type, or attempt to write a response while disposal is held.");
+    }
+    finally
+    {
+        handler.ReleaseDisposal.TrySetResult();
+        await execution.WaitAsync(watchdog);
+    }
+
+    Assert(handler.Disposals == 1, "Exactly one owned handler disposal must complete.");
+    Assert(context.Response.StatusCode == StatusCodes.Status200OK &&
+        context.Response.ContentType == "application/json; charset=utf-8" && Body(context) == "{\"label\":\"success before expiry\"}",
+        $"Expected the original success, got {context.Response.StatusCode}: {Body(context)}");
+});
+
+async Task CheckCooperativeDeadlineAsync(bool expire, bool useBudget = false)
+{
+    var watchdog = TimeSpan.FromSeconds(15); // Fail a hung test; never drives cancellation on the success path.
+    using var caller = new CancellationTokenSource();
+    using var followupCaller = new CancellationTokenSource();
+    var clock = new ManualDeadlineClock();
+    var deadline = new OperationDeadline(TimeSpan.FromMinutes(1), clock);
+    var budget = useBudget ? new OperationConcurrencyBudget(1) : null;
+    var probe = new CooperativeDeadlineProbe();
+    var registry = new OperationRegistryBuilder()
+        .Register<Input, Output>(binding.OperationId, probe.CreateHandler).Build();
+    using var services = new ServiceCollection().AddSingleton<ITransportOperationDispatcher>(
+        new DeadlineBridge(new OperationDispatcher(registry), deadline, budget)).BuildServiceProvider();
+
+    async Task InvokeFollowupAsync(string json, Action<DefaultHttpContext> verify)
+    {
+        var followupContext = Context(json);
+        followupContext.RequestServices = services;
+        followupContext.RequestAborted = followupCaller.Token;
+        using var followupRequest = followupContext.Request.Body;
+        using var followupResponse = followupContext.Response.Body;
+        await OperationHttpAdapter.ExecuteAsync(followupContext, binding);
+        verify(followupContext);
+    }
+
+    var context = Context();
+    context.RequestServices = services;
+    context.RequestAborted = caller.Token;
+    using var requestBody = context.Request.Body;
+    using var originalResponseBody = context.Response.Body;
+    using var responseBody = new CleanupCheckedResponse(() => probe.Disposals == 1);
+    context.Response.Body = responseBody;
+    var execution = OperationHttpAdapter.ExecuteAsync(context, binding);
+    Task? followup = null;
+    try
+    {
+        var (input, operationContext, linked) = await probe.Entered.Task.WaitAsync(watchdog);
+        Assert(input == new Input("A", 1) && operationContext.CorrelationId == context.TraceIdentifier);
+        Assert(linked.CanBeCanceled && linked != caller.Token && !linked.IsCancellationRequested,
+            "The handler must enter with a live linked token, not the request-abort token.");
+
+        if (expire) clock.Expire();
+        else caller.Cancel();
+
+        await probe.Disposing.Task.WaitAsync(watchdog);
+        Assert(linked.IsCancellationRequested && probe.ObservedCancellation == linked,
+            "The handler did not observe cancellation of its linked token.");
+        Assert(caller.IsCancellationRequested == !expire, "Deadline expiry must not abort the HTTP caller.");
+        Assert(!execution.IsCompleted && Body(context) == "", "The response must wait for owned cleanup.");
+
+        if (budget is not null)
+        {
+            Assert(budget.GetSnapshot().ActiveOperations == 1, "Expiry must not release the slot during disposal.");
+            followup = InvokeFollowupAsync("{\"tenant\":\"A\",\"id\":2}", overloaded =>
+            {
+                AssertProblem(overloaded, StatusCodes.Status503ServiceUnavailable,
+                    OperationConcurrencyBudget.CapacityExceededCode, "Operation capacity is temporarily unavailable.");
+                Assert(!overloaded.Response.Headers.ContainsKey("Retry-After"));
+            });
+            await followup.WaitAsync(watchdog);
+            Assert(probe.Creations == 1 && probe.Disposals == 0, "Rejection must not create a handler or release cleanup.");
+            Assert(!execution.IsCompleted && Body(context) == "", "The expired request must still be waiting for cleanup.");
+        }
+        probe.ReleaseDisposal.SetResult();
+
+        if (expire)
+        {
+            await execution.WaitAsync(watchdog);
+            AssertProblem(context, StatusCodes.Status504GatewayTimeout, deadlineCode, "The operation deadline expired.");
+        }
+        else
+        {
+            try { await execution.WaitAsync(watchdog); throw new InvalidOperationException("Caller cancellation was swallowed."); }
+            catch (OperationCanceledException error) { Assert(error.CancellationToken == caller.Token); }
+            Assert(context.Response.StatusCode != StatusCodes.Status504GatewayTimeout && context.Response.ContentType is null && Body(context) == "");
+        }
+        Assert(probe.Disposals == 1, "Exactly one owned handler must be disposed.");
+
+        if (budget is not null)
+        {
+            Assert(budget.GetSnapshot().ActiveOperations == 0 && !caller.IsCancellationRequested);
+            followup = InvokeFollowupAsync("{\"tenant\":\"A\",\"id\":3}", fresh =>
+                Assert(fresh.Response.StatusCode == StatusCodes.Status200OK && Body(fresh) == "{\"label\":\"allowed\"}", Body(fresh)));
+            await followup.WaitAsync(watchdog);
+            var (freshInput, freshToken) = probe.FreshInvocation;
+            Assert(freshInput == new Input("A", 3) && freshToken.CanBeCanceled && !freshToken.IsCancellationRequested &&
+                freshToken != linked && freshToken != followupCaller.Token,
+                "Readmission must dispatch the new input with its own live deadline token.");
+            Assert(probe.Creations == 2 && probe.Disposals == 2 && budget.GetSnapshot().ActiveOperations == 0,
+                "Readmission must create and dispose one new handler and return the slot.");
+        }
+    }
+    finally
+    {
+        probe.ReleaseDisposal.TrySetResult();
+        if (!execution.IsCompleted || followup is { IsCompleted: false })
+        {
+            try
+            {
+                await Task.WhenAll(caller.CancelAsync(), followupCaller.CancelAsync(), execution, followup ?? Task.CompletedTask)
+                    .WaitAsync(watchdog);
+            }
+            catch (OperationCanceledException) when (caller.IsCancellationRequested) { }
+        }
+    }
+}
+
+void AssertProblem(DefaultHttpContext context, int status, string code, string title)
+{
+    var body = Body(context);
+    Assert(context.Response.StatusCode == status && context.Response.ContentType == "application/problem+json; charset=utf-8", body);
+    using var problem = JsonDocument.Parse(body);
+    var root = problem.RootElement;
+    Assert(root.GetProperty("status").GetInt32() == status && root.GetProperty("code").GetString() == code &&
+        root.GetProperty("title").GetString() == title && root.GetProperty("type").GetString() == "about:blank" &&
+        root.EnumerateObject().Select(property => property.Name).Order().SequenceEqual(new[] { "code", "status", "title", "type" }) &&
+        !body.Contains("private"), body);
+}
 
 await Check("schema-uses-adapter-camelcase-required-and-strict-member-policy", () =>
 {
@@ -489,6 +794,179 @@ public sealed class Probe : ITransportOperationDispatcher
             : OperationResult<TResponse>.Failure(ResultError));
     }
 }
+sealed class LateSuccessDispatcher : ITransportOperationDispatcher
+{
+    private readonly TaskCompletionSource<OperationResult<Output>> completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<CancellationToken> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public Task Completion => completion.Task;
+    public int Calls { get; private set; }
+
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext context, string operationId,
+        TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
+    {
+        Calls++;
+        // This fixture serves the Input/Output binding and deliberately does not observe cancellation.
+        var pendingResult = (Task<OperationResult<TResponse>>)(object)completion.Task;
+        Entered.TrySetResult(cancellationToken);
+        return new(pendingResult);
+    }
+
+    public void Release() => completion.TrySetResult(OperationResult<Output>.Success(new Output("late success")));
+}
+
+sealed class ResponseWriteProbe(Action? onWrite = null) : MemoryStream
+{
+    private int writeAttempts;
+    public int WriteAttempts => Volatile.Read(ref writeAttempts);
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref writeAttempts);
+        onWrite?.Invoke();
+        return base.WriteAsync(buffer, cancellationToken);
+    }
+}
+
+sealed class CoreDispatchBridge(OperationDispatcher dispatcher) : ITransportOperationDispatcher
+{
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
+        => dispatcher.DispatchAsync<TRequest, TResponse>(operationId, request, operationContext, cancellationToken);
+}
+
+sealed class HostCorrelationHandler(Action<Input, string> observe) : IOperationHandler<Input, Output>
+{
+    public ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+    {
+        observe(request, context.CorrelationId);
+        return ValueTask.FromResult(OperationResult<Output>.Success(new Output("host correlation accepted")));
+    }
+}
+
+sealed class CleanupFaultHandler(string successLabel, Func<ValueTask> dispose) : IOperationHandler<Input, Output>, IAsyncDisposable
+{
+    public ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+        => ValueTask.FromResult(OperationResult<Output>.Success(new Output(successLabel)));
+
+    public ValueTask DisposeAsync() => dispose();
+}
+
+sealed class DeadlineBridge(OperationDispatcher dispatcher, OperationDeadline deadline, OperationConcurrencyBudget? budget) : ITransportOperationDispatcher
+{
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
+        => budget is null
+            ? deadline.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request, operationContext, cancellationToken)
+            : deadline.ExecuteAsync(token => budget.DispatchAsync<TRequest, TResponse>(
+                dispatcher, operationId, request, operationContext, token), cancellationToken);
+}
+
+sealed class CooperativeDeadlineProbe
+{
+    public TaskCompletionSource<(Input, OperationContext, CancellationToken)> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource Disposing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseDisposal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public CancellationToken ObservedCancellation { get; private set; }
+    public (Input?, CancellationToken) FreshInvocation { get; private set; }
+    private int creations;
+    private int disposals;
+    public int Creations => Volatile.Read(ref creations);
+    public int Disposals => Volatile.Read(ref disposals);
+
+    public IOperationHandler<Input, Output> CreateHandler() => new Handler(this, Interlocked.Increment(ref creations) == 1);
+
+    private sealed class Handler(CooperativeDeadlineProbe probe, bool waitForCancellation) : IOperationHandler<Input, Output>, IAsyncDisposable
+    {
+        public async ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+        {
+            if (!waitForCancellation)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                probe.FreshInvocation = (request, cancellationToken);
+                return OperationResult<Output>.Success(new Output("allowed"));
+            }
+
+            var cancellation = Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            probe.Entered.SetResult((request, context, cancellationToken));
+            try { await cancellation; }
+            catch (OperationCanceledException error)
+            {
+                probe.ObservedCancellation = error.CancellationToken;
+                throw new OperationCanceledException("private handler cancellation details", error.CancellationToken);
+            }
+            throw new InvalidOperationException("The cancellation wait completed without cancellation.");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (waitForCancellation)
+            {
+                probe.Disposing.SetResult();
+                await probe.ReleaseDisposal.Task;
+            }
+            Interlocked.Increment(ref probe.disposals);
+        }
+    }
+}
+
+sealed class GatedSuccessHandler(TimeSpan watchdog) : IOperationHandler<Input, Output>, IAsyncDisposable
+{
+    private CancellationToken operationToken;
+    private int disposals;
+    public TaskCompletionSource<CancellationToken> Disposing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseDisposal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public int Disposals => Volatile.Read(ref disposals);
+
+    public ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+    {
+        operationToken = cancellationToken;
+        return ValueTask.FromResult(OperationResult<Output>.Success(new Output("success before expiry")));
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Disposing.SetResult(operationToken);
+        await ReleaseDisposal.Task.WaitAsync(watchdog);
+        Interlocked.Increment(ref disposals);
+    }
+}
+
+sealed class CleanupCheckedResponse(Func<bool> cleanupComplete) : MemoryStream
+{
+    private int writeAttempts;
+    public int WriteAttempts => Volatile.Read(ref writeAttempts);
+
+    public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        Interlocked.Increment(ref writeAttempts);
+        if (!cleanupComplete()) throw new InvalidOperationException("Response write before owned handler disposal.");
+        return base.WriteAsync(buffer, cancellationToken);
+    }
+}
+
+sealed class ManualDeadlineClock : TimeProvider
+{
+    private ManualTimer? timer;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        => timer = new ManualTimer(callback, state);
+
+    public void Expire() => (timer ?? throw new InvalidOperationException("No deadline timer was created.")).Fire();
+
+    private sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
+    {
+        private int disposed;
+        public void Fire()
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+            callback(state);
+        }
+        public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+        public void Dispose() => Interlocked.Exchange(ref disposed, 1);
+        public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+    }
+}
+
 public sealed class FragmentedStream(byte[] bytes, int fragmentSize) : MemoryStream(bytes)
 {
     public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)

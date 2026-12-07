@@ -54,11 +54,27 @@ public static class CliApplication
                 Write(output, new { success = true, version = Version });
                 return 0;
             }
+            // Match only the standalone help forms, before parsing or accessing any paths.
+            const string profileUsage = $"[--profile {SupportedProfile}|{SmallApiTemplateFiles.Profile}]";
+            if (args is ["new", "--help"])
+                return WriteCommandHelp(output, "new", "Scaffold an experimental consumer from an Engine source checkout without building or starting services.",
+                    $"cehpalon new --name <ASCIIUpperIdentifier> --output <new-directory> --engine-root <existing-checkout> {profileUsage}",
+                    "cehpalon new --name DemoApp --output ./DemoApp --engine-root ./Cehpalon-Engine",
+                    [new("--name", true, "Use [A-Z][A-Za-z0-9]{0,63}, excluding DOS device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9) regardless of case."),
+                     new("--output", true, "Choose a new directory under an existing parent (no overwrite). Inside known program checkouts, only .local descendants are allowed. Observed symlinks or reparse points are rejected."),
+                     new("--engine-root", true, "Use an existing Engine checkout with the required source inputs and supported SDK/package policy. Observed symlinks or reparse points and MSBuild path metacharacters (% $ @ ; * ?) are rejected.")]);
+            if (args is ["validate", "--help"])
+                return WriteCommandHelp(output, "validate", "Check configuration against the selected profile without activating modules or starting services.",
+                    $"cehpalon validate --config <file> {profileUsage}",
+                    "cehpalon validate --config ./DemoApp/appsettings.json",
+                    [new("--config", true, FormattableString.Invariant(
+                        $"Use a JSON file encoded as strict UTF-8, at most {CompositionCompiler.MaximumConfigurationBytes} bytes. A leading UTF-8 BOM is allowed and counts toward the limit. Observed symlinks or reparse points are rejected."))]);
+
             return args[0] switch
             {
-                "new" => New(Parse(args, ["--name", "--output", "--engine-root", "--profile"]), output, fileSystem),
-                "validate" => Validate(Parse(args, ["--config", "--profile"]), output, error),
-                _ => throw new UsageFailure("usage.command", "Unknown command or extra arguments to --help/--version.")
+                "new" => New(Parse(args, "new", ["--name", "--output", "--engine-root", "--profile"]), output, fileSystem),
+                "validate" => Validate(Parse(args, "validate", ["--config", "--profile"]), output, error),
+                _ => throw new UsageFailure("usage.command", "Unknown command or extra arguments to --help/--version; use cehpalon --help.")
             };
         }
         catch (UsageFailure failure)
@@ -89,28 +105,42 @@ public static class CliApplication
         }
     }
 
-    private static Dictionary<string, string> Parse(string[] args, string[] allowed)
+    private static int WriteCommandHelp(TextWriter output, string command, string description, string usage, string example, HelpOption[] commandOptions)
+    {
+        HelpOption[] options = [.. commandOptions, new("--profile", false, "Select a supported profile; omit this option to use the default profile.")];
+        Write(output, new
+        {
+            success = true, command, description, usage, options,
+            profiles = new[] { SupportedProfile, SmallApiTemplateFiles.Profile }, defaultProfile = SupportedProfile, example
+        });
+        return 0;
+    }
+
+    private static Dictionary<string, string> Parse(string[] args, string command, string[] allowed)
     {
         var result = new Dictionary<string, string>(StringComparer.Ordinal);
         for (var index = 1; index < args.Length; index += 2)
         {
-            if (!allowed.Contains(args[index], StringComparer.Ordinal))
-                throw new UsageFailure("usage.option", "Unknown option; use --help for supported arguments.");
+            // String equality is ordinal; use the matched allowlist literal in the diagnostic.
+            var optionIndex = Array.IndexOf(allowed, args[index]);
+            if (optionIndex < 0)
+                throw new UsageFailure("usage.option", $"Unknown option; use cehpalon {command} --help.");
             if (index + 1 >= args.Length || string.IsNullOrWhiteSpace(args[index + 1]) || args[index + 1].StartsWith("--", StringComparison.Ordinal))
-                throw new UsageFailure("usage.value", "Every option requires one nonempty value.");
+                throw new UsageFailure("usage.value", $"Option {allowed[optionIndex]} requires one nonempty value; use cehpalon {command} --help.");
             if (!result.TryAdd(args[index], args[index + 1]))
-                throw new UsageFailure("usage.duplicate", "Options must not be repeated.");
+                throw new UsageFailure("usage.duplicate", $"Option {allowed[optionIndex]} must not be repeated; use cehpalon {command} --help.");
         }
         return result;
     }
 
-    private static string Required(Dictionary<string, string> options, string key) => options.TryGetValue(key, out var value)
-        ? value : throw new UsageFailure("usage.required", "A required option is missing; use --help.");
+    // The key and command are fixed call-site literals, never taken from CLI input.
+    private static string Required(Dictionary<string, string> options, string key, string command) => options.TryGetValue(key, out var value)
+        ? value : throw new UsageFailure("usage.required", $"Missing required option {key}; use cehpalon {command} --help.");
 
     private static int Validate(Dictionary<string, string> options, TextWriter output, TextWriter error)
     {
-        var profile = Profile(options);
-        var configPath = UserPath(Required(options, "--config"));
+        var profile = Profile(options, "validate");
+        var configPath = UserPath(Required(options, "--config", "validate"));
         DemandPlainAncestors(configPath);
         var compilation = CompositionCompiler.Compile(ReadConfiguration(configPath), profile == SupportedProfile ? TemplateFiles.Catalog() : SmallApiTemplateFiles.Catalog());
         if (!compilation.IsSuccess) throw new ConfigurationFailure(compilation.Diagnostics);
@@ -130,11 +160,11 @@ public static class CliApplication
 
     private static int New(Dictionary<string, string> options, TextWriter output, IToolingFileSystem fileSystem)
     {
-        var name = Required(options, "--name");
+        var name = Required(options, "--name", "new");
         if (!ValidName(name)) throw new UsageFailure("usage.name", "Use [A-Z][A-Za-z0-9]{0,63}, excluding reserved DOS device names.");
-        var profile = Profile(options);
-        var destination = Path.TrimEndingDirectorySeparator(UserPath(Required(options, "--output")));
-        var engineRoot = Path.TrimEndingDirectorySeparator(UserPath(Required(options, "--engine-root")));
+        var profile = Profile(options, "new");
+        var destination = Path.TrimEndingDirectorySeparator(UserPath(Required(options, "--output", "new")));
+        var engineRoot = Path.TrimEndingDirectorySeparator(UserPath(Required(options, "--engine-root", "new")));
         if (engineRoot.IndexOfAny(['%', '$', '@', ';', '*', '?']) >= 0)
             throw new PathFailure("source.path", "Engine source paths containing MSBuild expansion, escape, wildcard or item-list metacharacters are not supported.");
         var parent = Path.GetDirectoryName(destination);
@@ -200,11 +230,13 @@ public static class CliApplication
         return 0;
     }
 
-    private static string Profile(Dictionary<string, string> options)
+    // The command is a fixed call-site literal; the rejected profile is never echoed.
+    private static string Profile(Dictionary<string, string> options, string command)
     {
         var profile = options.GetValueOrDefault("--profile", SupportedProfile);
         if (profile is not (SupportedProfile or SmallApiTemplateFiles.Profile))
-            throw new UsageFailure("usage.profile", "Supported profiles are portable-request-reply and small-api.");
+            throw new UsageFailure("usage.profile",
+                $"Supported profiles are {SupportedProfile} and {SmallApiTemplateFiles.Profile}; omit --profile to use {SupportedProfile}. See cehpalon {command} --help.");
         return profile;
     }
 
@@ -335,6 +367,7 @@ public static class CliApplication
     }
 
     private static void Write(TextWriter writer, object value) => writer.WriteLine(JsonSerializer.Serialize(value, JsonOptions));
+    private sealed record HelpOption(string Name, bool Required, string Description);
     private sealed record SourceInput(string Path, string Sha256, long Bytes);
     private sealed record CliConfigurationDiagnostic(string Code, string Path, string Message,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Hint);

@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Cehpalon.Engine.Composition;
 using Cehpalon.Engine.Tooling;
 
 var checks = new List<object>();
@@ -90,13 +91,14 @@ void AssertNoPublish(string parent, string target)
     Assert(!Directory.EnumerateFileSystemEntries(parent).Any(), "A rejected request left owned files or staging directories.");
 }
 
-string CreateSourceFixture(string parent)
+string CreateSourceFixture(string parent, bool includeSmallApi = false)
 {
     var root = Path.Combine(parent, "Cehpalon-Engine");
     Directory.CreateDirectory(Path.Combine(root, ".git"));
     Directory.CreateDirectory(Path.Combine(parent, "Cehpalon-Engine-Docs", ".git"));
     Directory.CreateDirectory(Path.Combine(parent, "Cehpalon-Engine-Samples", ".git"));
-    foreach (var relative in sourcePaths)
+    var requiredPaths = includeSmallApi ? sourcePaths.Concat(SmallApiTemplateFiles.SourcePaths) : sourcePaths;
+    foreach (var relative in requiredPaths)
     {
         var target = Path.Combine(root, relative.Replace('/', Path.DirectorySeparatorChar));
         Directory.CreateDirectory(Path.GetDirectoryName(target)!);
@@ -116,29 +118,273 @@ void UsageWithoutFiles(params string[] arguments)
     AssertNoPublish(parent, target);
 }
 
-Check("help-without-filesystem-work", () =>
+Check("top-level-introspection-json-and-no-filesystem-work", () =>
 {
-    var before = Snapshot(runRoot);
-    var result = Run("--help");
-    Assert(result.Code == 0 && result.Output.Contains("new", StringComparison.Ordinal) && result.Output.Contains("validate", StringComparison.Ordinal));
-    Assert(result.Error.Length == 0);
-    SameSnapshot(before, runRoot);
-});
-Check("version-without-filesystem-work", () =>
-{
-    var before = Snapshot(runRoot);
-    var result = Run("--version");
-    Assert(result.Code == 0 && !string.IsNullOrWhiteSpace(result.Output) && result.Error.Length == 0);
-    SameSnapshot(before, runRoot);
+    var parent = Scope();
+    var sentinel = Path.Combine(parent, "keep.txt");
+    File.WriteAllText(sentinel, "Owned introspection fixture.");
+    var before = Snapshot(parent);
+    var previousDirectory = Directory.GetCurrentDirectory();
+
+    (string Output, string Version) ReadIntrospection(string label, string[] arguments, bool expectCommands = false)
+    {
+        var writes = 0;
+        var moves = 0;
+        var fileSystem = new DelegatingFileSystem((_, _) => writes++, (_, _) => moves++);
+        var result = Invoke(arguments, fileSystem);
+        Assert(writes == 0 && moves == 0, $"{label}: must not write or publish through the filesystem seam.");
+        Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([sentinel]), $"{label}: working directory entries changed.");
+        SameSnapshot(before, parent);
+        Assert(result.Code == 0 && result.Error.Length == 0, $"{label}: expected exit 0 and empty stderr; got exit {result.Code}.");
+        Assert(result.Output.EndsWith(Environment.NewLine, StringComparison.Ordinal)
+            && result.Output[..^Environment.NewLine.Length].IndexOfAny(['\r', '\n']) < 0,
+            $"{label}: expected exactly one newline-terminated JSON stdout line.");
+        using var document = JsonDocument.Parse(result.Output);
+        var root = document.RootElement;
+        Assert(root.GetProperty("success").ValueKind == JsonValueKind.True, $"{label}: expected success: true.");
+        var version = root.GetProperty("version").GetString();
+        Assert(!string.IsNullOrWhiteSpace(version), $"{label}: expected a nonempty version string.");
+        if (expectCommands)
+            Assert(root.GetProperty("commands").EnumerateArray().Select(command => command.GetString()).SequenceEqual([
+                "new --name <ASCIIUpperIdentifier> --output <new-directory> --engine-root <existing-checkout> [--profile portable-request-reply|small-api]",
+                "validate --config <file> [--profile portable-request-reply|small-api]", "--help", "--version"
+            ]), $"{label}: unexpected top-level command inventory.");
+        return (result.Output, version!);
+    }
+
+    try
+    {
+        Directory.SetCurrentDirectory(parent);
+        var help = ReadIntrospection("--help", ["--help"], expectCommands: true);
+        var noArgs = ReadIntrospection("no arguments", []);
+        var version = ReadIntrospection("--version", ["--version"]);
+        Assert(help.Version == noArgs.Version && help.Version == version.Version, "All top-level introspection forms must report the same version.");
+        Assert(noArgs.Output == help.Output, "No arguments must produce byte-for-byte identical stdout to standalone --help.");
+    }
+    finally
+    {
+        Directory.SetCurrentDirectory(previousDirectory);
+    }
 });
 
-Check("no-command-shows-help-without-filesystem-work", () =>
+JsonDocument ReadCommandHelp(string command)
 {
-    var before = Snapshot(runRoot);
-    var result = Run();
-    Assert(result.Code == 0 && result.Error.Length == 0 && result.Output.Contains("new", StringComparison.Ordinal));
-    SameSnapshot(before, runRoot);
+    var writes = 0;
+    var moves = 0;
+    var fileSystem = new DelegatingFileSystem((_, _) => writes++, (_, _) => moves++);
+    var result = Invoke([command, "--help"], fileSystem);
+    Assert(writes == 0 && moves == 0, "Command help must not write or publish through the filesystem seam.");
+    Assert(result.Code == 0 && result.Error.Length == 0, "Expected exit 0 and empty stderr for command help; got " + result.Code);
+    Assert(result.Output.EndsWith(Environment.NewLine, StringComparison.Ordinal)
+        && result.Output[..^Environment.NewLine.Length].IndexOfAny(['\r', '\n']) < 0,
+        "Expected exactly one JSON stdout line.");
+    return JsonDocument.Parse(result.Output);
+}
+
+void AssertHelpHeader(JsonElement help, string command, string usage, string example)
+{
+    Assert(help.GetProperty("success").GetBoolean());
+    Assert(help.GetProperty("command").GetString() == command);
+    Assert(!string.IsNullOrWhiteSpace(help.GetProperty("description").GetString()));
+    Assert(help.GetProperty("usage").GetString() == usage);
+    Assert(help.GetProperty("profiles").EnumerateArray().Select(profile => profile.GetString())
+        .SequenceEqual(["portable-request-reply", "small-api"]));
+    Assert(help.GetProperty("defaultProfile").GetString() == "portable-request-reply");
+    Assert(help.GetProperty("example").GetString() == example);
+}
+
+Dictionary<string, string> ReadHelpOptions(JsonElement help, params string[] requiredOptions)
+{
+    var options = help.GetProperty("options").EnumerateArray().ToDictionary(option => option.GetProperty("name").GetString()!);
+    Assert(options.Count == requiredOptions.Length + 1, "Help must list only this command's options.");
+    Assert(!options["--profile"].GetProperty("required").GetBoolean());
+    foreach (var name in requiredOptions)
+        Assert(options[name].GetProperty("required").GetBoolean(), "Help must mark " + name + " as required.");
+    return options.ToDictionary(option => option.Key, option => option.Value.GetProperty("description").GetString()!);
+}
+
+Check("new-command-help-lists-scaffold-options-and-constraints", () =>
+{
+    using var json = ReadCommandHelp("new");
+    var help = json.RootElement;
+    AssertHelpHeader(help, "new",
+        "cehpalon new --name <ASCIIUpperIdentifier> --output <new-directory> --engine-root <existing-checkout> [--profile portable-request-reply|small-api]",
+        "cehpalon new --name DemoApp --output ./DemoApp --engine-root ./Cehpalon-Engine");
+    var options = ReadHelpOptions(help, "--name", "--output", "--engine-root");
+    Assert(options["--name"].Contains("[A-Z][A-Za-z0-9]{0,63}", StringComparison.Ordinal)
+        && options["--name"].Contains("DOS device names", StringComparison.Ordinal));
+    Assert(options["--output"].Contains("existing parent", StringComparison.Ordinal)
+        && options["--output"].Contains("no overwrite", StringComparison.Ordinal)
+        && options["--output"].Contains(".local", StringComparison.Ordinal));
+    Assert(options["--engine-root"].Contains("existing Engine checkout", StringComparison.Ordinal)
+        && options["--engine-root"].Contains("required source inputs", StringComparison.Ordinal)
+        && options["--engine-root"].Contains("MSBuild", StringComparison.Ordinal));
 });
+
+Check("validate-command-help-lists-config-policy-and-no-activation", () =>
+{
+    using var json = ReadCommandHelp("validate");
+    var help = json.RootElement;
+    AssertHelpHeader(help, "validate", "cehpalon validate --config <file> [--profile portable-request-reply|small-api]",
+        "cehpalon validate --config ./DemoApp/appsettings.json");
+    Assert(help.GetProperty("description").GetString()!.Contains("without activating", StringComparison.Ordinal));
+    var options = ReadHelpOptions(help, "--config");
+    Assert(options["--config"].Contains("JSON file", StringComparison.Ordinal)
+        && options["--config"].Contains("strict UTF-8", StringComparison.Ordinal)
+        && options["--config"].Contains("1048576 bytes", StringComparison.Ordinal)
+        && options["--config"].Contains("BOM", StringComparison.Ordinal));
+});
+
+const string rejectedHelpInput = "rejected-command-help-input-fixture";
+foreach (var invocation in new (string Name, string Code, string[] Arguments)[]
+{
+    ("new-help-extra-argument", "usage.option", ["new", "--help", rejectedHelpInput]),
+    ("validate-help-extra-argument", "usage.option", ["validate", "--help", rejectedHelpInput]),
+    ("validate-help-as-config-value", "usage.value", ["validate", "--config", "--help"]),
+    ("new-help-as-output-value", "usage.value", ["new", "--output", "--help"]),
+    ("validate-help-after-config-path", "usage.option", ["validate", "--config", "./" + rejectedHelpInput + ".json", "--help"]),
+    ("new-help-command-is-case-sensitive", "usage.command", ["New", "--help"]),
+    ("validate-help-option-is-case-sensitive", "usage.option", ["validate", "--HELP"])
+})
+    Check(invocation.Name, () => AssertDiagnostic(Run(invocation.Arguments), invocation.Code, rejectedHelpInput));
+
+const string requiredInput = "RequiredOptionInputFixture";
+const string newOptionError = "Unknown option; use cehpalon new --help.";
+const string validateOptionError = "Unknown option; use cehpalon validate --help.";
+const string commandError = "Unknown command or extra arguments to --help/--version; use cehpalon --help.";
+const string profileGuidance = "Supported profiles are portable-request-reply and small-api; omit --profile to use portable-request-reply.";
+const string newProfileError = profileGuidance + " See cehpalon new --help.";
+const string validateProfileError = profileGuidance + " See cehpalon validate --help.";
+const string configValueError = "Option --config requires one nonempty value; use cehpalon validate --help.";
+const string outputValueError = "Option --output requires one nonempty value; use cehpalon new --help.";
+const string validateProfileValueError = "Option --profile requires one nonempty value; use cehpalon validate --help.";
+const string nextOption = "--unrecognized-" + requiredInput;
+var requiredOptionDiagnostics = new (string Name, string[] Arguments, int Exit, string Code, string Message)[]
+{
+    ("new-missing-name", ["new", "--output", "$target", "--engine-root", "$source"],
+        2, "usage.required", "Missing required option --name; use cehpalon new --help."),
+    ("new-missing-output", ["new", "--engine-root", "$source", "--name", requiredInput],
+        2, "usage.required", "Missing required option --output; use cehpalon new --help."),
+    ("new-missing-engine-root-before-output-parent-check", ["new", "--name", requiredInput, "--output", "$nested"],
+        2, "usage.required", "Missing required option --engine-root; use cehpalon new --help."),
+    ("validate-missing-config", ["validate", "--profile", "small-api"],
+        2, "usage.required", "Missing required option --config; use cehpalon validate --help."),
+    ("new-missing-name-before-profile-and-other-missing-options", ["new", "--profile", requiredInput],
+        2, "usage.required", "Missing required option --name; use cehpalon new --help."),
+    ("new-missing-output-before-missing-engine-root", ["new", "--name", requiredInput],
+        2, "usage.required", "Missing required option --output; use cehpalon new --help."),
+    ("new-invalid-name-before-profile-and-output", ["new", "--name", "invalid-" + requiredInput, "--profile", requiredInput],
+        2, "usage.name", "Use [A-Z][A-Za-z0-9]{0,63}, excluding reserved DOS device names."),
+    ("new-invalid-profile-before-output", ["new", "--name", requiredInput, "--profile", requiredInput],
+        2, "usage.profile", newProfileError),
+    ("new-output-namespace-before-missing-engine-root", ["new", "--name", requiredInput, "--output", @"\\?\C:\" + requiredInput],
+        3, "path.namespace", "Windows device and extended path namespaces are not supported."),
+    ("validate-invalid-profile-before-missing-config", ["validate", "--profile", requiredInput],
+        2, "usage.profile", validateProfileError),
+    ("new-malformed-output-before-missing-name", ["new", "--output", " "], 2, "usage.value", outputValueError),
+    ("validate-malformed-config-is-not-missing", ["validate", "--config"], 2, "usage.value", configValueError),
+    ("new-duplicate-before-missing-name", ["new", "--output", "$target", "--output", "$nested"],
+        2, "usage.duplicate", "Option --output must not be repeated; use cehpalon new --help."),
+    ("new-mixed-help-before-missing-output", ["new", "--name", requiredInput, "--help"], 2, "usage.option", newOptionError),
+    ("validate-mixed-help-before-missing-config", ["validate", "--profile", "small-api", "--help"], 2, "usage.option", validateOptionError),
+    ("validate-unknown-argument-before-missing-config", ["validate", "--" + requiredInput, "value"], 2, "usage.option", validateOptionError)
+};
+var optionValueDiagnostics = new (string Name, string[] Arguments, int Exit, string Code, string Message)[]
+{
+    ("option-value-validate-profile-before-next-option-and-config-read", ["validate", "--config", "$config", "--profile", nextOption],
+        2, "usage.value", validateProfileValueError),
+    ("option-value-validate-config-followed-by-help-is-not-command-help", ["validate", "--config", "--help"],
+        2, "usage.value", configValueError),
+    ("option-value-new-empty-name", ["new", "--name", "", "--output", "$target", "--engine-root", "$source"],
+        2, "usage.value", "Option --name requires one nonempty value; use cehpalon new --help."),
+    ("option-value-new-missing-engine-root", ["new", "--name", requiredInput, "--output", "$target", "--engine-root"],
+        2, "usage.value", "Option --engine-root requires one nonempty value; use cehpalon new --help."),
+    ("option-value-new-profile-before-next-option-and-source-read", ["new", "--name", requiredInput, "--output", "$target", "--engine-root", "$source", "--profile", nextOption],
+        2, "usage.value", "Option --profile requires one nonempty value; use cehpalon new --help."),
+    ("option-value-validate-malformed-repeat-before-duplicate-and-config-read", ["validate", "--config", "$config", "--config"],
+        2, "usage.value", configValueError)
+};
+var duplicateOptionDiagnostics = new (string Name, string[] Arguments, int Exit, string Code, string Message)[]
+{
+    ("duplicate-option-new-name", ["new", "--name", "First" + requiredInput, "--output", "$target", "--engine-root", "$engine", "--name", "Second" + requiredInput],
+        2, "usage.duplicate", "Option --name must not be repeated; use cehpalon new --help."),
+    ("duplicate-option-new-engine-root", ["new", "--name", "Demo", "--output", "$target", "--engine-root", "$source", "--engine-root", "$nested"],
+        2, "usage.duplicate", "Option --engine-root must not be repeated; use cehpalon new --help."),
+    ("duplicate-option-new-profile", ["new", "--name", "Demo", "--output", "$target", "--engine-root", "$source", "--profile", "portable-request-reply", "--profile", "small-api"],
+        2, "usage.duplicate", "Option --profile must not be repeated; use cehpalon new --help."),
+    ("duplicate-option-validate-config", ["validate", "--config", "$config", "--config", "$nested"],
+        2, "usage.duplicate", "Option --config must not be repeated; use cehpalon validate --help."),
+    ("duplicate-option-validate-profile", ["validate", "--config", "$config", "--profile", "small-api", "--profile", "portable-request-reply"],
+        2, "usage.duplicate", "Option --profile must not be repeated; use cehpalon validate --help."),
+    ("duplicate-option-new-blank-second-value", ["new", "--output", "$target", "--output", " \t"],
+        2, "usage.value", outputValueError),
+    ("duplicate-option-validate-option-like-second-value", ["validate", "--config", "$config", "--config", nextOption],
+        2, "usage.value", configValueError),
+    ("duplicate-option-validate-earlier-unknown-stays-unknown", ["validate", "--config", "$config", nextOption, requiredInput, "--config", "$nested"],
+        2, "usage.option", validateOptionError),
+    ("duplicate-option-new-case-variant-is-unknown", ["new", "--output", "$target", "--Output", "$nested"],
+        2, "usage.option", newOptionError)
+};
+var unknownArgumentDiagnostics = new (string Name, string[] Arguments, int Exit, string Code, string Message)[]
+{
+    ("unknown-argument-new-before-source-read", ["new", "--name", requiredInput, "--output", "$target", "--engine-root", "$source", nextOption, requiredInput + "Value"],
+        2, "usage.option", newOptionError),
+    ("unknown-positional-argument-validate-before-config-read", ["validate", "--config", "$config", requiredInput + "Positional"],
+        2, "usage.option", validateOptionError),
+    ("unknown-top-level-command", ["unknown-" + requiredInput, "--config", "$config"],
+        2, "usage.command", commandError),
+    ("extra-argument-to-global-help", ["--help", "new", nextOption, requiredInput + "Value"],
+        2, "usage.command", commandError),
+    ("extra-argument-to-global-version", ["--version", "validate", "--config", "$config"],
+        2, "usage.command", commandError)
+};
+var profileDiagnostics = new (string Name, string[] Arguments, int Exit, string Code, string Message)[]
+{
+    ("new-unsupported-profile-before-source-read", ["new", "--name", "Demo", "--output", "$target", "--engine-root", "$source", "--profile", requiredInput],
+        2, "usage.profile", newProfileError),
+    ("new-profile-case-variant-before-source-path-check", ["new", "--name", "Demo", "--output", "$target", "--engine-root", "$namespace", "--profile", "Portable-request-reply"],
+        2, "usage.profile", newProfileError),
+    ("validate-unsupported-profile-before-config-read", ["validate", "--config", "$config", "--profile", requiredInput],
+        2, "usage.profile", validateProfileError),
+    ("validate-profile-case-variant-before-config-path-check", ["validate", "--config", "$namespace", "--profile", "Small-api"],
+        2, "usage.profile", validateProfileError),
+    ("new-unknown-option-before-unsupported-profile", ["new", "--name", "Demo", "--profile", requiredInput, nextOption, "value"],
+        2, "usage.option", newOptionError),
+    ("validate-duplicate-option-before-unsupported-profile", ["validate", "--profile", requiredInput, "--profile", "small-api"],
+        2, "usage.duplicate", "Option --profile must not be repeated; use cehpalon validate --help.")
+};
+foreach (var scenario in requiredOptionDiagnostics
+    .Select(test => (Name: "required-option-" + test.Name, test.Arguments, test.Exit, test.Code, test.Message))
+    .Concat(optionValueDiagnostics).Concat(duplicateOptionDiagnostics).Concat(unknownArgumentDiagnostics).Concat(profileDiagnostics))
+{
+    Check(scenario.Name, () =>
+    {
+        var parent = Scope();
+        var target = Path.Combine(parent, requiredInput);
+        var arguments = scenario.Arguments.Select(value => value switch
+        {
+            "$target" => target,
+            "$nested" => Path.Combine(target, "nested"),
+            "$source" => Path.Combine(parent, requiredInput + "Source"),
+            "$engine" => engineRoot,
+            "$config" => Path.Combine(parent, requiredInput + ".json"),
+            "$namespace" => @"\\?\C:\" + requiredInput,
+            _ => value
+        }).ToArray();
+        var writes = 0;
+        var moves = 0;
+        var fileSystem = new DelegatingFileSystem((_, _) => writes++, (_, _) => moves++);
+        var result = Invoke(arguments, fileSystem);
+        Assert(writes == 0 && moves == 0, "Rejected usage must not write or publish through the filesystem seam.");
+        AssertNoPublish(parent, target);
+        Assert(result.Code == scenario.Exit && result.Output.Length == 0, "Expected rejection with no stdout and exit " + scenario.Exit);
+        Assert(!result.Error.Contains(requiredInput, StringComparison.Ordinal), "Diagnostic echoed user-supplied input.");
+        if (scenario.Code is "usage.value" or "usage.duplicate")
+            AssertDiagnostic(result, scenario.Code);
+        var expected = $$"""{"success":false,"code":"{{scenario.Code}}","message":"{{scenario.Message}}"}""";
+        Assert(result.Error == expected + Environment.NewLine, "Expected exactly one stderr JSON line: " + expected);
+    });
+}
 
 foreach (var invocation in new (string Name, string[] Arguments)[]
 {
@@ -229,8 +475,14 @@ Check("same-options-generate-identical-relative-file-bytes", () =>
     var parent = Scope();
     var first = Path.Combine(parent, "first");
     var second = Path.Combine(parent, "second");
-    Assert(Run(NewArguments(first)).Code == 0);
-    Assert(Run([.. NewArguments(second), "--profile", "portable-request-reply"]).Code == 0);
+    var omitted = Run(NewArguments(first));
+    var explicitProfile = Run([.. NewArguments(second), "--profile", "portable-request-reply"]);
+    foreach (var result in new[] { omitted, explicitProfile })
+    {
+        Assert(result.Code == 0 && result.Error.Length == 0);
+        using var json = JsonDocument.Parse(result.Output);
+        Assert(json.RootElement.GetProperty("profile").GetString() == "portable-request-reply");
+    }
     var expected = Snapshot(first);
     SameSnapshot(expected, second);
 });
@@ -495,6 +747,45 @@ foreach (var invalidSource in new (string Name, string Path, string Text)[]
     });
 }
 
+Check("scaffold-enforces-per-file-source-byte-limit", () =>
+{
+    const int byteLimit = 4 * 1024 * 1024;
+    const string relativePath = "src/Cehpalon.Engine.Core/Contracts.cs";
+    var source = CreateSourceFixture(Scope());
+    var input = Path.Combine(source, relativePath.Replace('/', Path.DirectorySeparatorChar));
+    using (var file = File.Open(input, FileMode.Append))
+    {
+        // Keep the copied C# valid, and make the UTF-8 byte count differ from the character count.
+        file.Write("\n// source-size-boundary-fixture é "u8);
+        var padding = new byte[checked((int)(byteLimit - file.Length - 1))];
+        padding.AsSpan().Fill((byte)' ');
+        file.Write(padding);
+        file.WriteByte((byte)'\n');
+    }
+    Assert(new FileInfo(input).Length == byteLimit, "Expected a source fixture of exactly 4 MiB.");
+
+    var acceptedTarget = Path.Combine(Scope(), "consumer");
+    var accepted = Run(NewArguments(acceptedTarget, root: source));
+    Assert(accepted.Code == 0 && accepted.Error.Length == 0, "Expected successful scaffolding at exactly 4 MiB; got exit " + accepted.Code);
+    Assert(Snapshot(acceptedTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(expectedFiles.Order(StringComparer.Ordinal)),
+        "Expected the complete scaffold at the byte limit.");
+    using var manifest = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(acceptedTarget, "engine-source.json")));
+    var observed = manifest.RootElement.GetProperty("inputs").EnumerateArray().Single(item => item.GetProperty("path").GetString() == relativePath);
+    Assert(observed.GetProperty("bytes").GetInt64() == byteLimit, "The scaffold must record the full source input size.");
+
+    using (var file = File.Open(input, FileMode.Append))
+        file.WriteByte((byte)' ');
+    Assert(new FileInfo(input).Length == byteLimit + 1, "Expected the same source fixture one byte over 4 MiB.");
+
+    var rejectedParent = Scope();
+    var rejectedTarget = Path.Combine(rejectedParent, "consumer");
+    var rejected = Run(NewArguments(rejectedTarget, root: source));
+    Assert(rejected.Code == 3 && rejected.Output.Length == 0, "Expected exit 3 with empty stdout one byte over the limit.");
+    Assert(rejected.Error == """{"success":false,"code":"source.size","message":"An Engine source input exceeds the supported limit."}""" + Environment.NewLine,
+        "Expected the fixed source.size stderr line without paths or source text.");
+    AssertNoPublish(rejectedParent, rejectedTarget);
+});
+
 foreach (var metacharacter in new[] { ";", "%", "$", "@" })
 {
     Check("msbuild-metacharacter-in-source-path-rejected-" + metacharacter, () =>
@@ -634,8 +925,14 @@ Check("valid-generated-config-validates-without-changing-files", () =>
     var target = Path.Combine(parent, "output");
     Assert(Run(NewArguments(target)).Code == 0);
     var before = Snapshot(parent);
-    var result = Run("validate", "--config", Path.Combine(target, "appsettings.json"));
+    var config = Path.Combine(target, "appsettings.json");
+    var result = Run("validate", "--config", config);
     Assert(result.Code == 0 && result.Error.Length == 0, "Generated config rejected: " + result.Error);
+    using var json = JsonDocument.Parse(result.Output);
+    Assert(json.RootElement.GetProperty("profile").GetString() == "portable-request-reply");
+    var explicitProfile = Run("validate", "--config", config, "--profile", "portable-request-reply");
+    Assert(explicitProfile.Code == 0 && explicitProfile.Error.Length == 0);
+    Assert(result.Output == explicitProfile.Output, "Omitting --profile should yield the same result as the explicit portable profile.");
     SameSnapshot(before, parent);
 });
 
@@ -809,14 +1106,161 @@ Check("oversize-config-rejected-without-content-disclosure", () =>
     SameSnapshot(before, parent);
 });
 
-Check("invalid-utf8-config-is-rejected-without-modification", () =>
+const string configByteFixturePath = "config-byte-path-fixture.json";
+const string configByteFixtureValue = "config-byte-data-fixture";
+const string portableConfigByteModules = "\"app\": { \"Enabled\": true }";
+const string smallApiConfigByteModules = "\"host\": { \"Enabled\": true }, \"api\": { \"Enabled\": true }";
+
+byte[] ConfigByteFixture(bool bom = false, int? length = null, string modules = portableConfigByteModules)
+{
+    var json = Encoding.UTF8.GetBytes($$"""
+        {
+          "Unrelated": "{{configByteFixtureValue}}é",
+          "Cehpalon": {
+            "SchemaVersion": 1, "Architecture": "Modular", "Topology": "SingleProcess", "Pattern": "RequestReply",
+            "Modules": { {{modules}} }
+          }
+        }
+        """);
+    byte[] bytes = bom ? [0xEF, 0xBB, 0xBF, .. json] : json;
+    if (length is not int byteLength) return bytes;
+
+    var padded = new byte[byteLength];
+    bytes.CopyTo(padded, 0);
+    padded.AsSpan(bytes.Length).Fill((byte)' '); // Trailing JSON whitespace, one byte per space.
+    return padded;
+}
+
+byte[] MalformedConfigByteFixture(string modules = portableConfigByteModules)
+{
+    var bytes = ConfigByteFixture(modules: modules);
+    var index = bytes.AsSpan().IndexOf("é"u8);
+    Assert(index >= 0, "Expected a multibyte fixture value.");
+    // Break the UTF-8 sequence in a string where replacement decoding would still leave valid JSON.
+    bytes[index + 1] = (byte)'(';
+    return bytes;
+}
+
+CliResult ValidateConfigByteFixture(byte[] bytes, string? profile = null)
 {
     var parent = Scope();
-    var path = Path.Combine(parent, "invalid-utf8.json");
-    File.WriteAllBytes(path, [0x7B, 0x22, 0xC3, 0x28, 0x22, 0x3A, 0x30, 0x7D]);
-    var before = Snapshot(parent);
-    Assert(Run("validate", "--config", path).Code == 2);
-    SameSnapshot(before, parent);
+    var path = Path.Combine(parent, configByteFixturePath);
+    File.WriteAllBytes(path, bytes);
+    Assert(new FileInfo(path).Length == bytes.Length, "Configuration fixture byte length did not match.");
+
+    var result = profile is null
+        ? Run("validate", "--config", path)
+        : Run("validate", "--profile", profile, "--config", path);
+    Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([path]) && File.ReadAllBytes(path).SequenceEqual(bytes),
+        "Validation must leave only the unchanged input file.");
+    return result;
+}
+
+void AssertConfigByteSuccess(CliResult result, string profile)
+{
+    Assert(result.Code == 0 && result.Error.Length == 0, "Expected successful validation with empty stderr.");
+    Assert(result.Output.EndsWith(Environment.NewLine, StringComparison.Ordinal)
+        && !result.Output[..^Environment.NewLine.Length].Contains('\n'), "Expected one JSON line on stdout.");
+    using var json = JsonDocument.Parse(result.Output);
+    Assert(json.RootElement.GetProperty("success").GetBoolean()
+        && json.RootElement.GetProperty("status").GetString() == "passed"
+        && json.RootElement.GetProperty("profile").GetString() == profile
+        && json.RootElement.GetProperty("schemaVersion").GetInt32() == 1, $"Expected a successful {profile} validation result.");
+}
+
+void AssertConfigByteDiagnostic(CliResult result, string code, string message)
+{
+    AssertDiagnostic(result, code, configByteFixtureValue);
+    Assert(!result.Error.Contains(configByteFixturePath, StringComparison.Ordinal), "Diagnostic echoed the configuration path.");
+    var expected = $$"""{"success":false,"code":"{{code}}","message":"{{message}}"}""";
+    Assert(result.Error == expected + Environment.NewLine, "Configuration byte rejection stderr changed.");
+}
+
+foreach (var fixture in new (string Name, int? Length)[]
+{
+    ("validate-accepts-utf8-bom", null),
+    ("validate-accepts-exact-config-byte-limit-including-bom", CompositionCompiler.MaximumConfigurationBytes)
+})
+{
+    Check(fixture.Name, () =>
+    {
+        var result = ValidateConfigByteFixture(ConfigByteFixture(bom: true, length: fixture.Length));
+        AssertConfigByteSuccess(result, "portable-request-reply");
+    });
+}
+
+Check("validate-rejects-one-byte-over-config-limit-including-bom", () =>
+{
+    // Without the three BOM bytes this same JSON payload would fit within the limit.
+    var result = ValidateConfigByteFixture(ConfigByteFixture(bom: true, length: CompositionCompiler.MaximumConfigurationBytes + 1));
+    AssertConfigByteDiagnostic(result, "config.size", "Configuration exceeds the supported UTF-8 byte limit.");
+});
+
+Check("invalid-utf8-config-is-rejected-without-modification", () =>
+{
+    var bytes = MalformedConfigByteFixture();
+    AssertConfigByteDiagnostic(ValidateConfigByteFixture(bytes), "config.encoding", "Configuration must be valid UTF-8.");
+});
+
+Check("small-api-validate-accepts-exact-config-byte-limit-including-bom", () =>
+{
+    var bytes = ConfigByteFixture(bom: true, length: CompositionCompiler.MaximumConfigurationBytes, modules: smallApiConfigByteModules);
+    AssertConfigByteSuccess(ValidateConfigByteFixture(bytes, "small-api"), "small-api");
+});
+
+Check("small-api-validate-rejects-one-byte-over-config-limit-including-bom", () =>
+{
+    var bytes = ConfigByteFixture(bom: true, length: CompositionCompiler.MaximumConfigurationBytes + 1, modules: smallApiConfigByteModules);
+    AssertConfigByteDiagnostic(ValidateConfigByteFixture(bytes, "small-api"), "config.size", "Configuration exceeds the supported UTF-8 byte limit.");
+});
+
+Check("small-api-validate-rejects-malformed-utf8-without-modification", () =>
+{
+    var bytes = MalformedConfigByteFixture(smallApiConfigByteModules);
+    // Prove a permissive decoder would leave a configuration that passes Small API validation.
+    var replacementDecoded = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(bytes));
+    AssertConfigByteSuccess(ValidateConfigByteFixture(replacementDecoded, "small-api"), "small-api");
+    AssertConfigByteDiagnostic(ValidateConfigByteFixture(bytes, "small-api"), "config.encoding", "Configuration must be valid UTF-8.");
+});
+
+Check("small-api-validate-reports-plan-with-explicitly-disabled-worker", () =>
+{
+    var bytes = ConfigByteFixture(modules: """
+        "graphql": { "Enabled": true },
+        "api": { "Enabled": true },
+        "worker": { "Enabled": false }
+        """);
+    var result = ValidateConfigByteFixture(bytes, "small-api");
+    Assert(result.Code == 0 && result.Error.Length == 0, "Expected Small API validation to exit 0 with empty stderr.");
+    using var json = JsonDocument.Parse(result.Output);
+    var plan = json.RootElement;
+    Assert(plan.GetProperty("activationOrder").EnumerateArray().Select(module => module.GetString()).SequenceEqual(["host", "api", "graphql"]),
+        "Expected only host, API and GraphQL in that activation order.");
+    var worker = plan.GetProperty("modules").EnumerateArray().Single(module => module.GetProperty("id").GetString() == "worker");
+    Assert(worker.GetProperty("isEnabled").ValueKind == JsonValueKind.False
+        && worker.GetProperty("reason").GetString() == "explicit Enabled:false",
+        "Expected the Worker decision to report explicit disablement.");
+});
+
+Check("small-api-validate-sparse-graphql-plan-requires-host", () =>
+{
+    const string graphqlOnly = "\"graphql\": { \"Enabled\": true }";
+    var result = ValidateConfigByteFixture(ConfigByteFixture(modules: graphqlOnly), "small-api");
+    AssertConfigByteSuccess(result, "small-api");
+    using var json = JsonDocument.Parse(result.Output);
+    var plan = json.RootElement;
+    Assert(plan.GetProperty("activationOrder").EnumerateArray().Select(module => module.GetString()).SequenceEqual(["host", "graphql"]),
+        "Expected the required host before GraphQL and no other module in the activation order.");
+    var enabled = plan.GetProperty("modules").EnumerateArray()
+        .Where(module => module.GetProperty("isEnabled").GetBoolean())
+        .Select(module => module.GetProperty("id").GetString())
+        .Order(StringComparer.Ordinal);
+    Assert(enabled.SequenceEqual(["graphql", "host"]), "Expected only GraphQL and its required host to be enabled.");
+
+    var hostDisabled = ConfigByteFixture(modules: $$"""
+        {{graphqlOnly}}, "host": { "Enabled": false }
+        """);
+    AssertDiagnostic(ValidateConfigByteFixture(hostDisabled, "small-api"), "config.invalid", nestedCode: "PLAN_FORBIDDEN");
 });
 
 string[] SmallArguments(string target) => [.. NewArguments(target), "--profile", "small-api"];
@@ -834,6 +1278,113 @@ Check("small-api-release-candidate-jwt-policy-rejected-before-output", () =>
     var result = Run([.. NewArguments(target, root: source), "--profile", "small-api"]);
     Assert(result.Code == 3 && !Directory.Exists(target));
     SameSnapshot(before, parent);
+});
+
+Check("scaffold-validates-package-pins-for-selected-profile", () =>
+{
+    var source = CreateSourceFixture(Scope(), includeSmallApi: true);
+    var smallTarget = Path.Combine(Scope(), "consumer");
+    var small = Run([.. NewArguments(smallTarget, root: source), "--profile", "small-api"]);
+    Assert(small.Code == 0 && small.Error.Length == 0, "Unchanged Small API source fixture must scaffold successfully: " + small.Error);
+    Assert(Snapshot(smallTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(smallFiles.Order(StringComparer.Ordinal)),
+        "Expected a complete Small API scaffold from the unchanged fixture.");
+
+    var hotChocolatePin = """<PackageVersion Include="HotChocolate.AspNetCore" Version="[16.7.1]" />"""u8;
+    var policy = Path.Combine(source, "Directory.Packages.props");
+    var original = File.ReadAllBytes(policy);
+    var index = original.AsSpan().IndexOf(hotChocolatePin);
+    Assert(index >= 0 && index == original.AsSpan().LastIndexOf(hotChocolatePin),
+        "Expected one copy of the supported HotChocolate.AspNetCore pin in the fixture.");
+    var end = index + hotChocolatePin.Length;
+    byte[] modified = [.. original.AsSpan(0, end), .. hotChocolatePin, .. original.AsSpan(end)];
+    File.WriteAllBytes(policy, modified);
+    var modifiedHash = Convert.ToHexStringLower(SHA256.HashData(modified));
+
+    var rejectedParent = Scope();
+    var rejectedTarget = Path.Combine(rejectedParent, "consumer");
+    var rejected = Run([.. NewArguments(rejectedTarget, root: source), "--profile", "small-api"]);
+    Assert(rejected.Code == 3 && rejected.Output.Length == 0, "Duplicate Small API package pin must return exit 3 with empty stdout.");
+    Assert(rejected.Error == """{"success":false,"code":"source.packages","message":"Engine package policy does not match the supported Small API profile."}""" + Environment.NewLine,
+        "Expected one structured source.packages error on stderr.");
+    AssertNoPublish(rejectedParent, rejectedTarget);
+
+    var portableTarget = Path.Combine(Scope(), "consumer");
+    var portable = Run([.. NewArguments(portableTarget, root: source), "--profile", "portable-request-reply"]);
+    Assert(portable.Code == 0 && portable.Error.Length == 0, "Portable scaffold must accept the same modified source fixture: " + portable.Error);
+    Assert(Snapshot(portableTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(expectedFiles.Order(StringComparer.Ordinal)),
+        "Expected the complete portable scaffold, including its project.");
+    using var manifest = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(portableTarget, "engine-source.json")));
+    var observedPolicy = manifest.RootElement.GetProperty("inputs").EnumerateArray()
+        .Single(input => input.GetProperty("path").GetString() == "Directory.Packages.props");
+    Assert(observedPolicy.GetProperty("sha256").GetString() == modifiedHash, "Portable scaffold must record the modified policy bytes.");
+});
+
+Check("scaffold-requires-only-selected-profile-source-inputs", () =>
+{
+    var source = CreateSourceFixture(Scope(), includeSmallApi: true);
+    var catalog = Path.Combine(source, "src", "Cehpalon.Engine.Transports.GraphQL", "GraphQLOperationCatalog.cs");
+    var original = File.ReadAllBytes(catalog);
+    File.Delete(catalog);
+
+    var portableTarget = Path.Combine(Scope(), "consumer");
+    var portable = Run([.. NewArguments(portableTarget, root: source), "--profile", "portable-request-reply"]);
+    Assert(portable.Code == 0 && portable.Error.Length == 0, "Portable scaffold must not require the GraphQL catalog: " + portable.Error);
+    Assert(Snapshot(portableTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(expectedFiles.Order(StringComparer.Ordinal)),
+        "Expected the complete nine-file portable scaffold.");
+
+    var smallParent = Scope();
+    var smallTarget = Path.Combine(smallParent, "consumer");
+    string[] smallArgs = [.. NewArguments(smallTarget, root: source), "--profile", "small-api"];
+    var rejected = Run(smallArgs);
+    Assert(rejected.Code == 3 && rejected.Output.Length == 0, "Missing Small API source input must return exit 3 with empty stdout.");
+    Assert(rejected.Error == """{"success":false,"code":"path.io","message":"The source, configuration or output path could not be safely read or written."}""" + Environment.NewLine,
+        "Expected one structured path.io error on stderr.");
+    AssertNoPublish(smallParent, smallTarget);
+
+    File.WriteAllBytes(catalog, original);
+    var retry = Run(smallArgs);
+    Assert(retry.Code == 0 && retry.Error.Length == 0, "Small API must scaffold to the same destination after restoring the catalog: " + retry.Error);
+    Assert(Snapshot(smallTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(smallFiles.Order(StringComparer.Ordinal)),
+        "Expected the complete fourteen-file Small API scaffold.");
+});
+
+Check("scaffold-preserves-sdk-and-nuget-policy-bytes", () =>
+{
+    var source = CreateSourceFixture(Scope(), includeSmallApi: true);
+    var policyInputs = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+    foreach (var fileName in new[] { "global.json", "NuGet.Config" })
+    {
+        var input = Path.Combine(source, fileName);
+        var original = File.ReadAllBytes(input);
+        var text = Encoding.UTF8.GetString(original).ReplaceLineEndings("\r\n")
+            .Replace("\r\n ", "\r\n   ", StringComparison.Ordinal);
+        if (fileName == "NuGet.Config")
+        {
+            const string rootTag = "<configuration>";
+            Assert(text.Contains(rootTag, StringComparison.Ordinal), "Expected the NuGet configuration root in the fixture.");
+            text = text.Replace(rootTag, rootTag + "\r\n    <!-- Policy formatting fixture -->", StringComparison.Ordinal);
+        }
+        File.WriteAllBytes(input, Encoding.UTF8.GetBytes(text));
+        var formatted = File.ReadAllBytes(input);
+        Assert(!formatted.AsSpan().SequenceEqual(original), $"{fileName} fixture must differ from the checkout bytes.");
+        policyInputs.Add(fileName, formatted);
+    }
+
+    foreach (var profile in new[] { "portable-request-reply", "small-api" })
+    {
+        var target = Path.Combine(Scope(), "consumer");
+        var result = Run([.. NewArguments(target, root: source), "--profile", profile]);
+        Assert(result.Code == 0 && result.Error.Length == 0, $"{profile} must accept the reformatted policy files: {result.Error}");
+        using var report = JsonDocument.Parse(result.Output);
+        Assert(report.RootElement.GetProperty("profile").GetString() == profile, $"Expected the {profile} scaffold.");
+        foreach (var (fileName, before) in policyInputs)
+        {
+            Assert(File.ReadAllBytes(Path.Combine(target, fileName)).AsSpan().SequenceEqual(before),
+                $"{profile} must copy {fileName} byte-for-byte from the fixture.");
+            Assert(File.ReadAllBytes(Path.Combine(source, fileName)).AsSpan().SequenceEqual(before),
+                $"{profile} must leave the fixture's {fileName} bytes unchanged.");
+        }
+    }
 });
 
 Check("small-api-exact-files-determinism-and-profile-specific-validation", () =>
@@ -927,7 +1478,7 @@ Check("small-api-unknown-option-rejection-keeps-exact-stderr", () =>
 {
     var result = Run("validate", "--profile", "small-api", "--unknown", "rejected-option-fixture");
     AssertDiagnostic(result, "usage.option", "rejected-option-fixture");
-    Assert(result.Error == """{"success":false,"code":"usage.option","message":"Unknown option; use --help for supported arguments."}""" + Environment.NewLine);
+    Assert(result.Error == """{"success":false,"code":"usage.option","message":"Unknown option; use cehpalon validate --help."}""" + Environment.NewLine);
 });
 
 Check("small-api-missing-config-rejection-keeps-exact-stderr", () =>
@@ -971,6 +1522,41 @@ Check("small-api-publication-collision-keeps-outsider-bytes", () =>
     Assert(Invoke(SmallArguments(target), fs).Code == 3);
     Assert(File.ReadAllText(Path.Combine(target, "outsider.txt")) == "owned by another writer");
     Assert(Directory.EnumerateDirectories(parent).Single() == target && Directory.EnumerateFiles(target).Count() == 1);
+});
+
+Check("small-api-publication-io-failure-cleans-owned-stage-and-allows-retry", () =>
+{
+    var parent = Scope();
+    var target = Path.Combine(parent, "consumer");
+    var neighbor = Path.Combine(parent, "neighbor.bin");
+    byte[] sentinel = [0, 255, 13, 10, 1];
+    File.WriteAllBytes(neighbor, sentinel);
+    var physical = new PhysicalToolingFileSystem();
+    var moves = 0;
+    Dictionary<string, string>? staged = null;
+    var fs = new DelegatingFileSystem(physical.WriteAllBytes, (stage, destination) =>
+    {
+        moves++;
+        Assert(destination == target && Path.GetDirectoryName(stage) == parent, "Expected a sibling stage for the requested target.");
+        Assert(!Directory.Exists(target) && !File.Exists(target), "Target already exists at publication.");
+        var files = Snapshot(stage);
+        Assert(files.Keys.Order(StringComparer.Ordinal).SequenceEqual(smallFiles.Order(StringComparer.Ordinal))
+            && !Directory.EnumerateDirectories(stage).Any(), "Publication attempted without the exact Small API scaffold in staging.");
+        staged = files;
+        throw new IOException("Injected Small API publication failure (private detail).");
+    });
+
+    var result = Invoke(SmallArguments(target), fs);
+    Assert(moves == 1 && staged is not null, "Expected exactly one publish attempt to reach the injected fault.");
+    Assert(result.Code == 3 && result.Output.Length == 0, "Expected exit 3 and empty stdout after publication failure.");
+    Assert(result.Error == """{"success":false,"code":"path.io","message":"The source, configuration or output path could not be safely read or written."}""" + Environment.NewLine,
+        "Expected the fixed path.io stderr line without exception details.");
+    Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([neighbor]), "Failure left a target or staging residue, or removed the neighbor.");
+    Assert(File.ReadAllBytes(neighbor).SequenceEqual(sentinel), "Failure changed neighboring bytes.");
+
+    var retry = Run(SmallArguments(target));
+    Assert(retry.Code == 0 && retry.Error.Length == 0, "Retry at the same target failed: " + retry.Error);
+    SameSnapshot(staged!, target);
 });
 
 var output = new

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -50,14 +51,15 @@ application.MapCehpalonGraphQL();
 application.MapPost("/budget", (HttpContext http) => OperationHttpAdapter.ExecuteAsync(http, budgetBinding));
 await application.StartAsync();
 var url = application.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
-using var client = new HttpClient { BaseAddress = new Uri(url) };
-async Task<(int Status,string Body)> Post(string body, bool anonymous = false, bool unknownLength = false)
+using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(url) };
+async Task<(int Status,string Body)> Post(string body, bool anonymous = false, bool unknownLength = false,
+    CancellationToken cancellationToken = default)
 {
     using var request = new HttpRequestMessage(HttpMethod.Post,"/graphql");
     if (anonymous) request.Headers.Add("X-Test-Anonymous","true");
     request.Content = unknownLength ? new UnknownLengthContent(body) : new StringContent(body,Encoding.UTF8,"application/json");
-    using var response = await client.SendAsync(request);
-    return ((int)response.StatusCode,await response.Content.ReadAsStringAsync());
+    using var response = await client.SendAsync(request, cancellationToken);
+    return ((int)response.StatusCode,await response.Content.ReadAsStringAsync(cancellationToken));
 }
 string Envelope(string query, object? variables = null) => JsonSerializer.Serialize(new { query, variables });
 string Query(int id=1,string tenant="A") => Envelope("query($input:RequestInput!){catalogItem(input:$input){tenant id label}}",new { input=new { tenant,id } });
@@ -133,6 +135,52 @@ await Check("http-and-graphql-share-actual-budget-and-admit-after-release", asyn
     var recovered = await Post(Envelope(query)).WaitAsync(deadline.Token);
     Assert(recovered.Status == 200 && !recovered.Body.Contains("errors") && fixture.BudgetFactories == 2, recovered.Body);
 });
+await Check("graphql-sibling-aliases-share-actual-one-slot-budget", async () =>
+{
+    var fixture = (Fixture)application.Services.GetRequiredService<ITransportOperationDispatcher>();
+    var factoriesBefore = fixture.BudgetFactories;
+    const int leftId = Fixture.LeftSiblingId, rightId = Fixture.RightSiblingId;
+    var query = $$"""
+        {
+          left: budgetedItem(input:{tenant:"A",id:{{leftId}}}){id}
+          right: budgetedItem(input:{tenant:"A",id:{{rightId}}}){id}
+        }
+        """;
+    using var caller = new CancellationTokenSource();
+    var pending = Post(Envelope(query), cancellationToken: caller.Token);
+    int admittedId, rejectedId;
+    (int Status, string Body) response;
+    try
+    {
+        await Task.WhenAll(fixture.SiblingBudgetEntered.Task, fixture.SiblingBudgetRejected.Task)
+            .WaitAsync(Fixture.SiblingBudgetWatchdog);
+        admittedId = await fixture.SiblingBudgetEntered.Task;
+        rejectedId = await fixture.SiblingBudgetRejected.Task;
+        Assert((admittedId == leftId && rejectedId == rightId) || (admittedId == rightId && rejectedId == leftId),
+            $"Expected distinct alias inputs at admission and rejection; got {admittedId} and {rejectedId}.");
+        Assert(fixture.BudgetFactories - factoriesBefore == 1 && fixture.ActiveBudgetOperations == 1 && !pending.IsCompleted,
+            "Rejection must leave the admitted handler holding the only slot without constructing a second handler.");
+    }
+    finally
+    {
+        fixture.SiblingBudgetRelease.TrySetResult();
+        caller.CancelAfter(Fixture.SiblingBudgetWatchdog);
+        response = await pending;
+    }
+
+    var admittedAlias = admittedId == leftId ? "left" : "right";
+    var rejectedAlias = rejectedId == leftId ? "left" : "right";
+    using var document = JsonDocument.Parse(response.Body);
+    var data = document.RootElement.GetProperty("data");
+    var error = document.RootElement.GetProperty("errors").EnumerateArray().Single();
+    Assert(response.Status == 200 && data.GetProperty(admittedAlias).GetProperty("id").GetInt32() == admittedId
+        && data.GetProperty(rejectedAlias).ValueKind == JsonValueKind.Null, response.Body);
+    Assert(error.GetProperty("path").EnumerateArray().Single().GetString() == rejectedAlias
+        && error.GetProperty("extensions").GetProperty("code").GetString() == OperationConcurrencyBudget.CapacityExceededCode
+        && error.GetProperty("message").GetString() == "Operation capacity is temporarily unavailable.", response.Body);
+    Assert(fixture.BudgetFactories - factoriesBefore == 1 && fixture.ActiveBudgetOperations == 0,
+        "The single admitted handler must return the slot on completion.");
+});
 await Check("audit-read-timeout-is-a-redacted-graphql-field-error", async () =>
 {
     var response = await Post(Query(8));
@@ -194,6 +242,387 @@ await Check("operation-deadline-is-a-redacted-graphql-field-error", async () =>
         "The operation deadline expired." && !response.Body.Contains("private"), response.Body);
 });
 await application.StopAsync();
+
+await Check("graphql-completion-counts-executed-fields-not-written-selections", async () =>
+{
+    OperationBinding<Request, Response> completionBinding = new("catalog.completion", _ => null);
+    var factoryCalls = 0;
+    var disposals = 0;
+    var completions = new ConcurrentQueue<OperationDispatchCompletion>();
+    var registry = new OperationRegistryBuilder().Register<Request, Response>(completionBinding.OperationId, () =>
+    {
+        Interlocked.Increment(ref factoryCalls);
+        return new CompletionHandler(() => Interlocked.Increment(ref disposals));
+    }).Build();
+    var dispatcher = new OperationDispatcher(registry, completions.Enqueue);
+    var completionCatalog = new GraphQLOperationCatalog.Builder().AddQuery("catalogItem", completionBinding).Build();
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    host.Services.AddSingleton<ITransportOperationDispatcher>(new CoreDispatchBridge(dispatcher));
+    host.Services.AddCehpalonGraphQL(completionCatalog);
+    await using var app = host.Build();
+    app.Use(async (http, next) =>
+    {
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "fixture")], "test-fixture"));
+        await next(http);
+    });
+    app.MapCehpalonGraphQL();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await app.StartAsync(timeout.Token);
+    var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false }) { BaseAddress = new Uri(address) };
+
+    const string query = """
+        query Completion($input: RequestInput!) {
+          merged: catalogItem(input: $input) { id }
+          ...ItemLabel
+          separate: catalogItem(input: $input) { tenant id }
+        }
+        fragment ItemLabel on Query {
+          merged: catalogItem(input: $input) { label }
+        }
+        """;
+    using var content = new StringContent(Envelope(query, new { input = new { tenant = "A", id = 23 } }), Encoding.UTF8, "application/json");
+    using var response = await loopback.PostAsync("/graphql", content, timeout.Token);
+    var body = await response.Content.ReadAsStringAsync(timeout.Token);
+    Assert(response.StatusCode == HttpStatusCode.OK, $"HTTP {(int)response.StatusCode}: {body}");
+    using var actual = JsonDocument.Parse(body);
+    using var expected = JsonDocument.Parse("""{"data":{"merged":{"id":23,"label":"observed-A"},"separate":{"tenant":"A","id":23}}}""");
+    Assert(JsonElement.DeepEquals(actual.RootElement, expected.RootElement), body);
+
+    var (created, disposed, records) = (Volatile.Read(ref factoryCalls), Volatile.Read(ref disposals), completions.ToArray());
+    Assert(created == 2 && disposed == 2, $"Expected two factories and two disposals; got {created} and {disposed}.");
+    Assert(records.Length == 2 && records.All(record => record.Outcome == OperationDispatchOutcome.Success),
+        $"Expected two Success completions; got {records.Length}: [{string.Join(", ", records.Select(record => record.Outcome))}].");
+});
+
+await Check("cooperative-operation-deadline-joins-handler-cleanup-before-graphql-field-error", () =>
+    CheckCooperativeDeadlineAsync(DeadlineScenario.ExpireDuringExecution));
+await Check("graphql-caller-abort-with-deadline-cancels-linked-handler-and-finishes-cleanup", () =>
+    CheckCooperativeDeadlineAsync(DeadlineScenario.CallerAbort));
+await Check("graphql-deadline-cleanup-retains-capacity-and-allows-readmission", () =>
+    CheckCooperativeDeadlineAsync(DeadlineScenario.ExpireDuringExecutionWithBudget));
+await Check("graphql-deadline-during-cleanup-preserves-typed-data", () =>
+    CheckCooperativeDeadlineAsync(DeadlineScenario.ExpireDuringDisposal));
+await Check("shared-http-graphql-drain-closes-admission-before-last-cleanup", CheckSharedBudgetDrainAsync);
+
+async Task CheckSharedBudgetDrainAsync()
+{
+    var watchdog = TimeSpan.FromSeconds(15); // Failure bound only; barriers control the order.
+    const string capacityMessage = "Operation capacity is temporarily unavailable.";
+    OperationBinding<Request, Response> drainBinding = new("catalog.drain", _ => null);
+    var budget = new OperationConcurrencyBudget(3);
+    var probe = new SharedDrainProbe(budget, drainBinding.OperationId);
+    var drainCatalog = new GraphQLOperationCatalog.Builder().AddQuery("drainItem", drainBinding).Build();
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    host.Services.AddSingleton<ITransportOperationDispatcher>(probe);
+    host.Services.AddCehpalonGraphQL(drainCatalog);
+    await using var app = host.Build();
+    app.Use(async (http, next) =>
+    {
+        http.User = Principal();
+        await next(http);
+    });
+    app.MapCehpalonGraphQL();
+    using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+
+    static ClaimsPrincipal Principal() => new(new ClaimsIdentity([new Claim("sub", "fixture")], "test-fixture"));
+
+    async Task<(int Status, string? ContentType, string Body)> SendHttpAsync(int id)
+    {
+        using var request = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new { tenant = "A", id }));
+        using var response = new MemoryStream();
+        var http = new DefaultHttpContext { RequestServices = app.Services, User = Principal() };
+        http.Request.Method = "POST";
+        http.Request.ContentType = "application/json";
+        http.Request.Body = request;
+        http.Response.Body = response;
+        await OperationHttpAdapter.ExecuteAsync(http, drainBinding);
+        return (http.Response.StatusCode, http.Response.ContentType, Encoding.UTF8.GetString(response.ToArray()));
+    }
+
+    async Task<(HttpStatusCode Status, string Body)> SendGraphQLAsync(string alias, int id)
+    {
+        var query = $$"""{ {{alias}}: drainItem(input:{tenant:"A",id:{{id}}}){tenant id label} }""";
+        using var content = new StringContent(Envelope(query), Encoding.UTF8, "application/json");
+        using var response = await loopback.PostAsync("/graphql", content);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync());
+    }
+
+    void AssertState(bool closed, int active, int httpDisposals, int graphQLDisposals)
+    {
+        var snapshot = budget.GetSnapshot();
+        Assert(snapshot == new OperationConcurrencySnapshot(3, active, closed),
+            $"Expected closed={closed}, active={active} of 3; got {snapshot}.");
+        Assert(probe.Creations == 2 && probe.Http.Disposals == httpDisposals && probe.GraphQL.Disposals == graphQLDisposals,
+            $"Expected two factories and disposals {httpDisposals}/{graphQLDisposals}; got {probe.Creations} factories and {probe.Http.Disposals}/{probe.GraphQL.Disposals} disposals.");
+    }
+
+    var started = new List<Task>();
+    try
+    {
+        using var startup = new CancellationTokenSource(watchdog);
+        await app.StartAsync(startup.Token);
+        loopback.BaseAddress = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single());
+        var http = SendHttpAsync(SharedDrainProbe.HttpId);
+        started.Add(http);
+        var graphQL = SendGraphQLAsync("kept", SharedDrainProbe.GraphQLId);
+        started.Add(graphQL);
+        await Task.WhenAll(probe.Http.Entered.Task, probe.GraphQL.Entered.Task).WaitAsync(watchdog);
+        AssertState(false, 2, 0, 0);
+        Assert(!http.IsCompleted && !graphQL.IsCompleted, "Both successes must wait in owned cleanup.");
+
+        var drain = budget.DrainAsync();
+        started.Add(drain);
+        AssertState(true, 2, 0, 0);
+        Assert(!drain.IsCompleted, "Closing admission with a spare slot must not finish the drain.");
+
+        var newHttp = SendHttpAsync(43);
+        started.Add(newHttp);
+        var rejectedHttp = await newHttp.WaitAsync(watchdog);
+        using var problem = JsonDocument.Parse(rejectedHttp.Body);
+        using var expectedProblem = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            type = "about:blank", title = capacityMessage, status = 503, code = OperationConcurrencyBudget.CapacityExceededCode
+        }));
+        Assert(rejectedHttp.Status == 503 && rejectedHttp.ContentType == "application/problem+json; charset=utf-8"
+            && JsonElement.DeepEquals(problem.RootElement, expectedProblem.RootElement), rejectedHttp.Body);
+
+        var newGraphQL = SendGraphQLAsync("closed", 44);
+        started.Add(newGraphQL);
+        AssertFieldError(await newGraphQL.WaitAsync(watchdog), "closed", OperationConcurrencyBudget.CapacityExceededCode, capacityMessage);
+        AssertState(true, 2, 0, 0);
+        Assert(!drain.IsCompleted && !http.IsCompleted && !graphQL.IsCompleted,
+            "Rejecting either fresh request must not finish the drain or disturb either admitted request.");
+
+        probe.Http.Release.SetResult();
+        var keptHttp = await http.WaitAsync(watchdog);
+        using var httpJson = JsonDocument.Parse(keptHttp.Body);
+        using var expectedHttp = JsonDocument.Parse("""{"tenant":"A","id":41,"label":"drain-41","child":null}""");
+        Assert(keptHttp.Status == 200 && JsonElement.DeepEquals(httpJson.RootElement, expectedHttp.RootElement), keptHttp.Body);
+        AssertState(true, 1, 1, 0);
+        Assert(!drain.IsCompleted && !graphQL.IsCompleted, "Releasing only HTTP cleanup must leave GraphQL and the drain pending.");
+
+        probe.GraphQL.Release.SetResult();
+        var keptGraphQL = await graphQL.WaitAsync(watchdog);
+        using var graphQLJson = JsonDocument.Parse(keptGraphQL.Body);
+        using var expectedGraphQL = JsonDocument.Parse("""{"data":{"kept":{"tenant":"A","id":42,"label":"drain-42"}}}""");
+        Assert(keptGraphQL.Status == HttpStatusCode.OK && JsonElement.DeepEquals(graphQLJson.RootElement, expectedGraphQL.RootElement), keptGraphQL.Body);
+        await drain.WaitAsync(watchdog);
+        AssertState(true, 0, 1, 1);
+    }
+    finally
+    {
+        probe.Http.Release.TrySetResult();
+        probe.GraphQL.Release.TrySetResult();
+        try { await Task.WhenAll(started).WaitAsync(watchdog); }
+        finally
+        {
+            using var stop = new CancellationTokenSource(watchdog);
+            await app.StopAsync(stop.Token).WaitAsync(watchdog);
+        }
+    }
+}
+
+async Task CheckCooperativeDeadlineAsync(DeadlineScenario scenario)
+{
+    var watchdog = TimeSpan.FromSeconds(15); // Failure bound only; expiry is driven by the test clock.
+    using var caller = new CancellationTokenSource();
+    using var followupCaller = new CancellationTokenSource();
+    var clock = new ManualDeadlineClock();
+    var deadline = new OperationDeadline(TimeSpan.FromMinutes(1), clock);
+    var budget = scenario == DeadlineScenario.ExpireDuringExecutionWithBudget ? new OperationConcurrencyBudget(1) : null;
+    var keepSuccess = scenario == DeadlineScenario.ExpireDuringDisposal;
+    var probe = new CooperativeDeadlineProbe(budget, keepSuccess, watchdog);
+    OperationBinding<Request, Response> deadlineBinding = new("catalog.deadline", _ => null);
+    var registry = new OperationRegistryBuilder()
+        .Register<Request, Response>(deadlineBinding.OperationId, probe.CreateHandler).Build();
+    var deadlineCatalog = new GraphQLOperationCatalog.Builder().AddQuery("deadlineItem", deadlineBinding).Build();
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    host.Services.AddSingleton<ITransportOperationDispatcher>(new DeadlineBridge(new OperationDispatcher(registry), deadline, probe, budget));
+    host.Services.AddCehpalonGraphQL(deadlineCatalog);
+    await using var app = host.Build();
+    app.Use(async (http, next) =>
+    {
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "fixture")], "test-fixture"));
+        await next(http);
+    });
+    app.MapCehpalonGraphQL();
+
+    using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false });
+    async Task<(HttpStatusCode Status, string Body)> SendAsync(string alias, int id, CancellationToken token, string selection = "id")
+    {
+        var query = $$"""{ {{alias}}: deadlineItem(input:{tenant:"A",id:{{id}} }){ {{selection}} } }""";
+        using var content = new StringContent(Envelope(query), Encoding.UTF8, "application/json");
+        using var response = await loopback.PostAsync("/graphql", content, token);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync(token));
+    }
+
+    Task<(HttpStatusCode Status, string Body)>? pending = null;
+    Task<(HttpStatusCode Status, string Body)>? followup = null;
+    try
+    {
+        using var startup = new CancellationTokenSource(watchdog);
+        await app.StartAsync(startup.Token);
+        loopback.BaseAddress = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single());
+        pending = keepSuccess
+            ? SendAsync("kept", CooperativeDeadlineProbe.HeldId, caller.Token, "tenant id label")
+            : SendAsync("expired", CooperativeDeadlineProbe.HeldId, caller.Token);
+        var (input, linked) = await probe.Entered.Task.WaitAsync(watchdog);
+        var (httpAbort, resolverToken) = await probe.RequestTokens.Task.WaitAsync(watchdog);
+        Assert(input == new Request("A", CooperativeDeadlineProbe.HeldId), "The registered handler did not receive the typed GraphQL input.");
+        Assert(linked.CanBeCanceled && linked != resolverToken && linked != httpAbort && !linked.IsCancellationRequested,
+            "The registered handler must enter with a live deadline-linked token.");
+        Assert(clock.TimerCount == 1 && clock.FirstTimerIsArmed, "The operation must install a live deadline timer before handler entry.");
+
+        if (keepSuccess)
+        {
+            (CancellationToken? Cancellation, int Disposals) dispatch;
+            try
+            {
+                // Core only enters owned cleanup after the handler has returned its typed success.
+                await probe.Disposing.Task.WaitAsync(watchdog);
+                Assert(clock.FirstTimerIsArmed && !linked.IsCancellationRequested
+                    && !caller.IsCancellationRequested && !httpAbort.IsCancellationRequested && !resolverToken.IsCancellationRequested,
+                    "Cleanup must begin before either the deadline or the caller cancels.");
+                clock.ExpireFirst();
+                Assert(linked.IsCancellationRequested && !caller.IsCancellationRequested
+                    && !httpAbort.IsCancellationRequested && !resolverToken.IsCancellationRequested,
+                    "Only the deadline-linked token must cancel during cleanup.");
+                Assert(probe.Disposals == 0 && !probe.DispatchFinished.Task.IsCompleted
+                    && !probe.ResponseStarted.Task.IsCompleted && !pending.IsCompleted,
+                    "Dispatch and the GraphQL response must wait for owned cleanup.");
+            }
+            finally
+            {
+                probe.ReleaseDisposal.TrySetResult();
+                dispatch = await probe.DispatchFinished.Task.WaitAsync(watchdog);
+            }
+
+            var (status, body) = await pending.WaitAsync(watchdog);
+            Assert(await probe.ResponseStarted.Task.WaitAsync(watchdog) == 1 && probe.Disposals == 1
+                && dispatch.Cancellation is null && dispatch.Disposals == 1 && probe.Creations == 1 && clock.TimerCount == 1,
+                "Exactly one handler must finish disposal before dispatch completes and response headers start.");
+            using var document = JsonDocument.Parse(body);
+            using var expected = JsonDocument.Parse("""{"kept":{"tenant":"A","id":27,"label":"success before expiry"}}""");
+            var root = document.RootElement;
+            Assert(status == HttpStatusCode.OK && !root.TryGetProperty("errors", out _)
+                && JsonElement.DeepEquals(root.GetProperty("data"), expected.RootElement), body);
+            return;
+        }
+
+        if (scenario == DeadlineScenario.CallerAbort)
+        {
+            Assert(!caller.IsCancellationRequested && !httpAbort.IsCancellationRequested && !resolverToken.IsCancellationRequested
+                && !pending.IsCompleted, "The caller must abort an active request after handler entry.");
+            caller.Cancel();
+            try
+            {
+                var response = await pending.WaitAsync(watchdog);
+                throw new InvalidOperationException($"The canceled caller received HTTP {response.Status}: {response.Body}");
+            }
+            catch (OperationCanceledException canceled) when (pending.IsCanceled && canceled.CancellationToken == caller.Token)
+            {
+                // The loopback caller got its own cancellation, not a GraphQL response.
+            }
+
+            await probe.Disposing.Task.WaitAsync(watchdog);
+            Assert(httpAbort.IsCancellationRequested && resolverToken.IsCancellationRequested
+                && linked.IsCancellationRequested && probe.ObservedCancellation == linked,
+                "The HTTP abort must reach the resolver and cancel the token observed by the registered handler.");
+            Assert(clock.FirstTimerIsArmed, "The caller abort must reach the handler without firing the deadline timer.");
+            Assert(!probe.DispatchFinished.Task.IsCompleted && probe.Disposals == 0 && !probe.ResponseStarted.Task.IsCompleted,
+                "While owned cleanup is held, dispatch must not finish and response headers must not start.");
+
+            probe.ReleaseDisposal.SetResult();
+            var (cancellation, disposals) = await probe.DispatchFinished.Task.WaitAsync(watchdog);
+            Assert(cancellation == resolverToken, "The deadline wrapper must propagate resolver cancellation, not return a deadline error.");
+            Assert(disposals == 1, "The deadline wrapper must finish after exactly one owned async disposal.");
+            return;
+        }
+
+        clock.ExpireFirst();
+        await probe.Disposing.Task.WaitAsync(watchdog);
+        Assert(linked.IsCancellationRequested && probe.ObservedCancellation == linked,
+            "The handler did not observe cancellation of its deadline-linked token.");
+        Assert(!caller.IsCancellationRequested && !httpAbort.IsCancellationRequested && !resolverToken.IsCancellationRequested,
+            "Deadline expiry must not abort the GraphQL request or its HTTP caller.");
+        Assert(!probe.ResponseStarted.Task.IsCompleted && !pending.IsCompleted, "The response must wait for handler cleanup.");
+
+        if (budget is not null)
+        {
+            Assert(budget.GetSnapshot().ActiveOperations == 1, "Expiry must not release the slot during disposal.");
+            followup = SendAsync("saturated", 18, followupCaller.Token);
+            AssertFieldError(await followup.WaitAsync(watchdog), "saturated", OperationConcurrencyBudget.CapacityExceededCode,
+                "Operation capacity is temporarily unavailable.");
+            Assert(probe.Creations == 1 && probe.Disposals == 0 && budget.GetSnapshot().ActiveOperations == 1,
+                "Rejection must not construct another handler or release the held slot.");
+            Assert(!probe.DispatchFinished.Task.IsCompleted && !probe.ResponseStarted.Task.IsCompleted && !pending.IsCompleted,
+                "The expired request must still be waiting for cleanup after the independent rejection.");
+        }
+
+        probe.ReleaseDisposal.SetResult();
+        var expired = await pending.WaitAsync(watchdog);
+        Assert(await probe.ResponseStarted.Task.WaitAsync(watchdog) == 1 && probe.Disposals == 1,
+            "Exactly one owned handler must finish disposal before response headers start.");
+        AssertFieldError(expired, "expired", "operation.deadline_exceeded", "The operation deadline expired.");
+
+        if (budget is not null)
+        {
+            Assert(budget.GetSnapshot().ActiveOperations == 0, "Completed cleanup must return the slot.");
+            followup = SendAsync("recovered", CooperativeDeadlineProbe.RecoveredId, followupCaller.Token);
+            var (status, body) = await followup.WaitAsync(watchdog);
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            Assert(status == HttpStatusCode.OK && !root.TryGetProperty("errors", out _)
+                && root.GetProperty("data").GetProperty("recovered").GetProperty("id").GetInt32() == CooperativeDeadlineProbe.RecoveredId, body);
+            var (freshInput, freshToken, activeOperations) = await probe.Recovered.Task.WaitAsync(watchdog);
+            var (freshAbort, freshResolver) = await probe.RecoveredRequestTokens.Task.WaitAsync(watchdog);
+            Assert(freshInput == new Request("A", CooperativeDeadlineProbe.RecoveredId) && activeOperations == 1
+                && freshToken.CanBeCanceled && !freshToken.IsCancellationRequested
+                && freshToken != linked && freshToken != freshAbort && freshToken != freshResolver && clock.TimerCount == 3,
+                "Readmission must invoke the typed handler in the same budget with a fresh deadline-linked token.");
+            Assert(probe.Creations == 2 && probe.Disposals == 2 && budget.GetSnapshot().ActiveOperations == 0,
+                "Readmission must construct and dispose one new handler and return the slot.");
+        }
+    }
+    finally
+    {
+        probe.ReleaseExecution.TrySetResult();
+        probe.ReleaseDisposal.TrySetResult();
+        try
+        {
+            if (pending is { IsCompleted: false }) caller.Cancel();
+            if (followup is { IsCompleted: false }) followupCaller.Cancel();
+            try { await Task.WhenAll(pending ?? Task.CompletedTask, followup ?? Task.CompletedTask).WaitAsync(watchdog); }
+            catch (OperationCanceledException) when (caller.IsCancellationRequested || followupCaller.IsCancellationRequested) { }
+        }
+        finally
+        {
+            using var stopBudget = new CancellationTokenSource(watchdog);
+            await app.StopAsync(stopBudget.Token);
+        }
+    }
+}
+
+void AssertFieldError((HttpStatusCode Status, string Body) response, string alias, string code, string message)
+{
+    var (status, body) = response;
+    Assert(status == HttpStatusCode.OK, body);
+    using var document = JsonDocument.Parse(body);
+    var root = document.RootElement;
+    var error = root.GetProperty("errors").EnumerateArray().Single();
+    Assert(root.GetProperty("data").GetProperty(alias).ValueKind == JsonValueKind.Null
+        && error.GetProperty("path").EnumerateArray().Single().GetString() == alias
+        && error.GetProperty("extensions").GetProperty("code").GetString() == code
+        && error.GetProperty("message").GetString() == message
+        && !body.Contains("private", StringComparison.Ordinal), body);
+}
 var report=new { scope="Experimental loopback HTTP adapter fixture; no JWT/IdP, tenant authority, TLS or supported-Windows proof",passed=checks.Count-failed,failed,checks };
 var json=JsonSerializer.Serialize(report,new JsonSerializerOptions{WriteIndented=true});
 var output=args.FirstOrDefault(arg=>arg.StartsWith("--output="))?[9..];
@@ -206,15 +635,23 @@ public sealed class Fixture : ITransportOperationDispatcher
 {
     private readonly OperationConcurrencyBudget budget = new(1);
     private readonly OperationDispatcher dispatcher;
+    private int budgetFactories;
+    public int BudgetFactories => Volatile.Read(ref budgetFactories);
+    public int ActiveBudgetOperations => budget.GetSnapshot().ActiveOperations;
     public TaskCompletionSource BudgetEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource BudgetRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    public int BudgetFactories { get; private set; }
+
+    public const int LeftSiblingId = 11, RightSiblingId = 12;
+    public static readonly TimeSpan SiblingBudgetWatchdog = TimeSpan.FromSeconds(15);
+    public TaskCompletionSource<int> SiblingBudgetEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<int> SiblingBudgetRejected { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource SiblingBudgetRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public Fixture()
     {
         dispatcher = new(new OperationRegistryBuilder().Register<Request, Response>("catalog.budget", () =>
         {
-            BudgetFactories++;
+            Interlocked.Increment(ref budgetFactories);
             return new BudgetedOperation(this);
         }).Build());
     }
@@ -228,6 +665,11 @@ public sealed class Fixture : ITransportOperationDispatcher
                 fixture.BudgetEntered.TrySetResult();
                 await fixture.BudgetRelease.Task.WaitAsync(token);
             }
+            else if (request.Id is LeftSiblingId or RightSiblingId)
+            {
+                fixture.SiblingBudgetEntered.TrySetResult(request.Id);
+                await fixture.SiblingBudgetRelease.Task.WaitAsync(SiblingBudgetWatchdog, token);
+            }
             return OperationResult<Response>.Success(new(request.Tenant, request.Id, "budgeted"));
         }
     }
@@ -238,8 +680,15 @@ public sealed class Fixture : ITransportOperationDispatcher
     public async ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest,TResponse>(HttpContext httpContext,string operationId,TRequest request,OperationContext operationContext,CancellationToken cancellationToken)
     {
         if (operationId == "catalog.budget")
-            return await budget.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request,
+        {
+            var result = await budget.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request,
                 operationContext, cancellationToken);
+            // Signal only after the shared budget itself has rejected this alias.
+            if (request is Request { Id: LeftSiblingId or RightSiblingId } sibling
+                && !result.IsSuccess && result.Error.Code == OperationConcurrencyBudget.CapacityExceededCode)
+                SiblingBudgetRejected.TrySetResult(sibling.Id);
+            return result;
+        }
         Interlocked.Increment(ref Calls);LastOperation=operationId;CorrelationLength=operationContext.CorrelationId.Length;
         var input=(Request)(object)request!;
         if(input.Tenant=="B") return OperationResult<TResponse>.Failure(new("access.denied","tenant B secret"));
@@ -256,6 +705,228 @@ public sealed class Fixture : ITransportOperationDispatcher
         return OperationResult<TResponse>.Success((TResponse)(object)new Response(input.Tenant,input.Id,"fixture-"+input.Tenant));
     }
 }
+
+sealed class CoreDispatchBridge(OperationDispatcher dispatcher) : ITransportOperationDispatcher
+{
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken) =>
+        dispatcher.DispatchAsync<TRequest, TResponse>(operationId, request, operationContext, cancellationToken);
+}
+
+sealed class CompletionHandler(Action disposed) : IOperationHandler<Request, Response>, IAsyncDisposable
+{
+    public ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token) =>
+        ValueTask.FromResult(OperationResult<Response>.Success(new(request.Tenant, request.Id, $"observed-{request.Tenant}")));
+
+    public ValueTask DisposeAsync()
+    {
+        disposed();
+        return ValueTask.CompletedTask;
+    }
+}
+
+sealed class SharedDrainProbe : ITransportOperationDispatcher
+{
+    public const int HttpId = 41, GraphQLId = 42;
+    private readonly OperationConcurrencyBudget budget;
+    private readonly OperationDispatcher dispatcher;
+    private int creations;
+    public int Creations => Volatile.Read(ref creations);
+    public DisposalGate Http { get; } = new();
+    public DisposalGate GraphQL { get; } = new();
+
+    public SharedDrainProbe(OperationConcurrencyBudget budget, string operationId)
+    {
+        this.budget = budget;
+        dispatcher = new(new OperationRegistryBuilder().Register<Request, Response>(operationId, () =>
+        {
+            Interlocked.Increment(ref creations);
+            return new Handler(this);
+        }).Build());
+    }
+
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken) =>
+        budget.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request, operationContext, cancellationToken);
+
+    public sealed class DisposalGate
+    {
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int disposals;
+        public int Disposals => Volatile.Read(ref disposals);
+
+        public async ValueTask DisposeHandlerAsync()
+        {
+            Entered.TrySetResult();
+            await Release.Task;
+            Interlocked.Increment(ref disposals);
+        }
+    }
+
+    private sealed class Handler(SharedDrainProbe probe) : IOperationHandler<Request, Response>, IAsyncDisposable
+    {
+        private DisposalGate? gate;
+        public ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token)
+        {
+            gate = request.Id switch { HttpId => probe.Http, GraphQLId => probe.GraphQL, _ => null };
+            return ValueTask.FromResult(OperationResult<Response>.Success(new(request.Tenant, request.Id, $"drain-{request.Id}")));
+        }
+
+        public ValueTask DisposeAsync() => gate?.DisposeHandlerAsync() ?? ValueTask.CompletedTask;
+    }
+}
+
+sealed class DeadlineBridge(OperationDispatcher dispatcher, OperationDeadline deadline, CooperativeDeadlineProbe probe,
+    OperationConcurrencyBudget? budget)
+    : ITransportOperationDispatcher
+{
+    public async ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
+    {
+        var held = request is Request { Id: CooperativeDeadlineProbe.HeldId };
+        if (held)
+        {
+            probe.RequestTokens.SetResult((httpContext.RequestAborted, cancellationToken));
+            httpContext.Response.OnStarting(() =>
+            {
+                probe.ResponseStarted.SetResult(probe.Disposals);
+                return Task.CompletedTask;
+            });
+        }
+        else if (request is Request { Id: CooperativeDeadlineProbe.RecoveredId })
+        {
+            probe.RecoveredRequestTokens.SetResult((httpContext.RequestAborted, cancellationToken));
+        }
+
+        CancellationToken? observedCancellation = null;
+        try
+        {
+            return budget is null
+                ? await deadline.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request, operationContext, cancellationToken)
+                : await deadline.ExecuteAsync(token => budget.DispatchAsync<TRequest, TResponse>(
+                    dispatcher, operationId, request, operationContext, token), cancellationToken);
+        }
+        catch (OperationCanceledException error)
+        {
+            observedCancellation = error.CancellationToken;
+            throw;
+        }
+        finally
+        {
+            if (held) probe.DispatchFinished.SetResult((observedCancellation, probe.Disposals));
+        }
+    }
+}
+
+enum DeadlineScenario
+{
+    ExpireDuringExecution,
+    CallerAbort,
+    ExpireDuringExecutionWithBudget,
+    ExpireDuringDisposal
+}
+
+sealed class CooperativeDeadlineProbe(OperationConcurrencyBudget? budget, bool keepSuccess, TimeSpan watchdog)
+{
+    public const int HeldId = 17;
+    public const int RecoveredId = 19;
+    public TaskCompletionSource<(CancellationToken HttpAbort, CancellationToken Resolver)> RequestTokens { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<(CancellationToken HttpAbort, CancellationToken Resolver)> RecoveredRequestTokens { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<(Request Input, CancellationToken Linked)> Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<(Request Input, CancellationToken Linked, int ActiveOperations)> Recovered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseExecution { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource Disposing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource ReleaseDisposal { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<(CancellationToken? Cancellation, int Disposals)> DispatchFinished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource<int> ResponseStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public CancellationToken ObservedCancellation { get; private set; }
+    private int creations;
+    private int disposals;
+    public int Creations => Volatile.Read(ref creations);
+    public int Disposals => Volatile.Read(ref disposals);
+    private int ActiveOperations => budget?.GetSnapshot().ActiveOperations ?? 0;
+
+    public IOperationHandler<Request, Response> CreateHandler() =>
+        new Handler(this, Interlocked.Increment(ref creations) == 1, keepSuccess, watchdog);
+
+    private sealed class Handler(CooperativeDeadlineProbe probe, bool held, bool keepSuccess, TimeSpan watchdog)
+        : IOperationHandler<Request, Response>, IAsyncDisposable
+    {
+        public async ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token)
+        {
+            if (!held)
+            {
+                token.ThrowIfCancellationRequested();
+                probe.Recovered.SetResult((request, token, probe.ActiveOperations));
+                return OperationResult<Response>.Success(new(request.Tenant, request.Id, "recovered"));
+            }
+
+            if (keepSuccess)
+            {
+                probe.Entered.SetResult((request, token));
+                return OperationResult<Response>.Success(new("A", 27, "success before expiry"));
+            }
+
+            var execution = probe.ReleaseExecution.Task.WaitAsync(token);
+            probe.Entered.SetResult((request, token));
+            try { await execution; }
+            catch (OperationCanceledException error)
+            {
+                probe.ObservedCancellation = error.CancellationToken;
+                throw new OperationCanceledException("private handler cancellation details", error.CancellationToken);
+            }
+            throw new InvalidOperationException("The handler was released without observing cancellation.");
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (held)
+            {
+                var release = probe.ReleaseDisposal.Task.WaitAsync(watchdog);
+                probe.Disposing.SetResult();
+                await release;
+            }
+            Interlocked.Increment(ref probe.disposals);
+        }
+    }
+}
+
+sealed class ManualDeadlineClock : TimeProvider
+{
+    private ManualTimer? firstTimer;
+    private int timerCount;
+    public int TimerCount => Volatile.Read(ref timerCount);
+    public bool FirstTimerIsArmed => Volatile.Read(ref firstTimer)?.IsArmed == true;
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        if (dueTime <= TimeSpan.Zero || period != Timeout.InfiniteTimeSpan)
+            throw new InvalidOperationException("Expected a finite, one-shot deadline.");
+        var created = new ManualTimer(callback, state);
+        if (Interlocked.Increment(ref timerCount) == 1)
+            Volatile.Write(ref firstTimer, created);
+        return created;
+    }
+
+    public void ExpireFirst() => (Volatile.Read(ref firstTimer) ?? throw new InvalidOperationException("No deadline timer was created.")).Fire();
+
+    private sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
+    {
+        private int inactive;
+        public bool IsArmed => Volatile.Read(ref inactive) == 0;
+        public void Fire()
+        {
+            if (Interlocked.Exchange(ref inactive, 1) != 0)
+                throw new InvalidOperationException("The deadline timer was already fired or disposed.");
+            callback(state);
+        }
+        public bool Change(TimeSpan dueTime, TimeSpan period) => throw new NotSupportedException();
+        public void Dispose() => Interlocked.Exchange(ref inactive, 1);
+        public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+    }
+}
+
 public sealed class UnknownLengthContent : HttpContent
 {
     private readonly byte[] _bytes;

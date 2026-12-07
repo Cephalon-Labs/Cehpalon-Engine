@@ -12,9 +12,45 @@ platform gates remain outstanding; #3 is not changed by this tool.
 ```text
 cehpalon --help
 cehpalon --version
+cehpalon new --help
+cehpalon validate --help
 cehpalon new --name DemoApp --output <new-directory> --engine-root <existing-engine-checkout> [--profile portable-request-reply|small-api]
 cehpalon validate --config <file> [--profile portable-request-reply|small-api]
 ```
+
+`new --help` and `validate --help` are exact, case-sensitive invocations. Each
+returns exit 0 with one JSON line on stdout and empty stderr, before reading any
+files or activating anything. The response includes the command, usage,
+required and optional options, supported profiles, the `portable-request-reply`
+default, and one example. Combining `--help` with other command arguments is a
+usage error, not a help request.
+
+The `usage.required` diagnostic names the first missing required option reached
+in the existing validation order and points to `cehpalon new --help` or
+`cehpalon validate --help`. A recognized option with a missing, blank, or
+`--`-prefixed value instead reports `usage.value` and names the option and the
+invoked subcommand's help. For example, `cehpalon validate --config` reports:
+`Option --config requires one nonempty value; use cehpalon validate --help.`
+Repeating a recognized option with a nonempty value reports `usage.duplicate`,
+for example: `Option --config must not be repeated; use cehpalon validate --help.`
+A missing, blank, or `--`-prefixed second value still reports `usage.value`;
+an earlier unknown option still reports `usage.option`. Option matching is
+case-sensitive.
+
+An unrecognized argument where `new` or `validate` expects an option reports
+`usage.option` and points to `cehpalon new --help` or `cehpalon validate --help`,
+respectively. An unknown top-level command or extra arguments after global
+`--help` or `--version` reports `usage.command` and points to `cehpalon --help`.
+These rejections happen before filesystem access or module activation.
+
+An unsupported `--profile` value reports `usage.profile` and points to the
+invoked command's exact help (`cehpalon new --help` or `cehpalon validate --help`).
+Profile names are case-sensitive: use `portable-request-reply` or `small-api`, or
+omit `--profile` to use `portable-request-reply`. An unsupported value is never
+echoed and is rejected before reading source or configuration, staging, or activation.
+
+These diagnostics return exit 2 with one JSON line on stderr (`success`, `code`,
+`message`) and empty stdout, without echoing unknown tokens, supplied values or paths.
 
 `CliApplication.Run(string[], TextWriter, TextWriter)` returns 0 for success, 2 for
 usage/configuration rejection, and 3 for path/I/O/source failure. Results are JSON;

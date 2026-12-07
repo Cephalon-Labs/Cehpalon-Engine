@@ -7,6 +7,39 @@ handling. It creates isolated temporary fixtures and retains their paths in the
 JSON result for investigation. It never starts generated services or builds the
 generated application.
 
+Top-level introspection (no arguments, standalone `--help`, and standalone
+`--version`) returns exit 0, exactly one newline-terminated JSON line on stdout
+with `success: true` and the same nonempty version string, and empty stderr.
+No arguments produce identical stdout to standalone help, whose `commands`
+array lists `new`, `validate`, `--help`, and `--version` in that order. Each
+invocation preserves the contents of an owned working directory and makes no
+write or publication calls through the filesystem seam.
+
+Offline byte-boundary checks cover both default portable `validate` and explicit
+`validate --profile small-api` with a local host-and-API configuration. A valid
+configuration with a leading UTF-8 BOM and trailing JSON whitespace is accepted
+at exactly `CompositionCompiler.MaximumConfigurationBytes`, including the BOM.
+One byte over that limit returns `config.size`; malformed UTF-8 returns
+`config.encoding`. The Small API malformed fixture passes validation after
+replacement decoding, so the rejection specifically checks strict decoding.
+Success returns exit 0 with one JSON line on stdout identifying the profile and
+empty stderr. Both rejections return exit 2 with one JSON line on stderr and
+empty stdout, without echoing fixture paths or data. Validation preserves input
+bytes and creates no output files or directories.
+
+With API and GraphQL enabled and Worker explicitly disabled, offline
+`validate --profile small-api` exits 0 with empty stderr and reports the exact
+activation order `host`, `api`, `graphql`. The `modules` array retains the
+`worker` decision with `isEnabled: false` and reason `explicit Enabled:false`.
+Validation leaves the input bytes unchanged and creates no artifacts.
+
+When `Modules` explicitly enables only `graphql`, offline
+`validate --profile small-api` exits 0 and reports exactly `host`, then
+`graphql`, with no other enabled modules. Adding only `"host": { "Enabled": false }`
+rejects the required dependency: exit 2 with `config.invalid` and a nested
+`PLAN_FORBIDDEN` diagnostic on stderr, and no plan on stdout. Both runs leave
+only the byte-identical input file in their owned fixture directories.
+
 The fixed scaffold contains nine files. An internal filesystem interface wraps
 the production physical writer/mover to exercise a failure before and after each
 file write, a failed publication, and a destination created by another writer
@@ -31,16 +64,51 @@ current host. A privilege failure is reported as a failed check, not silently
 skipped or counted as path-isolation proof. Test-generated roots are under the
 OS temporary directory or an owned new directory under this checkout's `.local`.
 Negative output-boundary cases request a fresh nonexistent path under the
-three named checkout fixtures and verify refusal without creating it. Each fixture
-copies only the seventeen required source inputs, creates a dummy `.git` marker
-and Docs/Samples sibling directories with dummy `.git` markers; it does not require other repository
-checkouts or claim git-attested provenance. Windows-only extended-path alias
+three named checkout fixtures and verify refusal without creating it. Each boundary
+fixture copies the seventeen portable source inputs and creates dummy `.git` markers
+for Engine, Docs and Samples. It does not require other repository checkouts or
+claim git-attested provenance. Windows-only extended-path alias
 checks supplement cross-host lexical rejection of device namespaces. Actual
 source-checkout and generated compiler proof remains separate.
+The portable scaffold also accepts a required C# input padded with a comment to
+exactly 4 MiB (4,194,304 bytes) in a private fake checkout, publishes the complete
+scaffold, and records that size in `engine-source.json`. The same input one byte
+over the limit returns exit 3, empty stdout, and a fixed `source.size` stderr line
+without absolute paths or source text. The fresh destination parent remains empty,
+with neither a scaffold nor staging residue.
 An additional regression distinguishes the actual checkout from a same-named
 outer runner directory, preserving allowed `.local` output on hosted runners.
 
+`scaffold-validates-package-pins-for-selected-profile` first generates the full
+Small API scaffold from a complete, unchanged source fixture. Duplicating only
+its valid `HotChocolate.AspNetCore` pin makes `new --profile small-api` return exit
+3 with empty stdout and one structured `source.packages` error on stderr, leaving
+neither a destination nor staging residue. `new --profile portable-request-reply`
+still publishes its own scaffold from the same modified fixture and records the
+modified policy hash. Neither generated project is built by this check.
+
+`scaffold-requires-only-selected-profile-source-inputs` removes only
+`GraphQLOperationCatalog.cs` from a complete, owned Engine source fixture.
+Portable request/reply still publishes its exact nine files from that fixture.
+Small API exits 3 with empty stdout and one structured `path.io` diagnostic,
+leaving no destination or staging residue. Restoring the original catalog bytes
+lets Small API publish its exact fourteen files to the same destination. The
+check does not build either generated project or use package feeds.
+
+`scaffold-preserves-sdk-and-nuget-policy-bytes` changes only formatting in
+`global.json` and `NuGet.Config` in a complete, owned source fixture: CRLF and
+different indentation in both files, plus a harmless XML comment in `NuGet.Config`.
+The SDK pin and sole package feed stay unchanged. `new` exits 0 for each profile
+in a fresh destination, copies both policy files byte-for-byte, and leaves the
+fixture's policy bytes unchanged after each run. This checks preservation, not
+repeatability or invalid-policy rejection, without restoring or building either
+generated project or accessing package feeds.
+
 The Small API subset adds exact fourteen-file generation/determinism, pure validation
 of four profile configurations, unsupported capability rejection, all twenty-eight
-before/after file-write fault positions and a publication collision. Real HTTPS,
-JWT and tenant checks run in the separate generated-consumer Samples verifier.
+before/after file-write fault positions, a publication collision, and an injected
+I/O failure at the publish move after all fourteen files are staged. That failure
+must return exit 3 with empty stdout and the fixed `path.io` line on stderr, leave
+no target or staging residue, and preserve a neighboring sentinel byte-for-byte.
+A normal retry to the same target must publish the staged file set and bytes.
+Real HTTPS, JWT and tenant checks run in the separate generated-consumer Samples verifier.

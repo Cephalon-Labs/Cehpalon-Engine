@@ -1,13 +1,27 @@
 # HTTP adapter contracts
 
-Executable tests use DefaultHttpContext with a fixture authenticated principal and probe dispatcher. They exercise typed contracts, protected direct invocation, lazy mapping/authorization metadata, strict and bounded streamed JSON, generic error mapping, infrastructure faults and cancellation propagation before/during dispatch. These are adapter tests, not JWT or tenant-provider qualification. Small API consumer tests own real authenticated network invocation and cross-tenant business effects.
+Executable tests use `DefaultHttpContext` with a fixture authenticated principal and a probe dispatcher. They exercise typed contracts, protected direct invocation, lazy mapping/authorization metadata, strict and bounded streamed JSON, generic error mapping, infrastructure faults and cancellation propagation before/during dispatch. A loopback smoke test covers redaction of an already-returned deadline error.
+
+`host-correlation-identifier-preserves-valid-and-repairs-invalid` uses fresh in-memory `DefaultHttpContext` instances and a typed bridge to a real Core-registered handler. Each request invokes the handler once and returns the exact typed `200` JSON response. A host-set `TraceIdentifier` of 256 characters reaches the handler unchanged; a 257-character or whitespace-only value is replaced with an identifier parseable as a GUID in `N` format. This check covers host correlation only, not caller headers or W3C `traceparent`, and opens no listener.
+
+`registered-cleanup-fault-is-observed-before-http-problem` uses an owned `DefaultHttpContext` and forwards the typed request to a real Core `OperationDispatcher` with a completion observer. The registered handler returns a fixed success, then waits in `DisposeAsync` before throwing. While disposal is held there is neither a completion record nor a body write. After release, one factory call and one disposal attempt produce exactly one `Fault` completion after the disposal fault and before the first body write. HTTP returns only the standard `500` `internal.error` problem, without the success payload or exception details. This check uses no listener or deadline.
+
+Without a deadline installed, a separate in-process check waits for a synthetic dispatcher to enter, cancels `RequestAborted`, and only then releases the dispatcher to return a fixed success without throwing. The adapter must propagate `OperationCanceledException` with the exact caller token, call the dispatcher once, and neither set a response content type nor attempt to write the body.
+
+Separate in-process tests connect the same typed binding to `OperationDeadline` and a real Core-registered handler through `ITransportOperationDispatcher`. Once the handler is waiting asynchronously on its linked token, the test fires a manual deadline timer and holds async disposal open. The handler observes expiry without aborting the request, and HTTP writes a redacted `504` problem (`operation.deadline_exceeded`) only after disposal. A separate control cancels `RequestAborted` without firing the timer; it joins cleanup and propagates cancellation with the original caller token, without writing a response. The wall-clock watchdog only fails a hung test.
+
+A third in-process case wraps registered dispatch in a shared one-slot `OperationConcurrencyBudget` under the opt-in deadline. After manual expiry reaches the first handler's disposal barrier, a second typed request receives the redacted `503` (`operation.capacity_exceeded`) without creating another handler. Releasing disposal allows the first request to finish with the redacted `504`. A fresh typed request through the same budget and deadline policy then succeeds with a new handler and a distinct, uncancelled linked token.
+
+`operation-deadline-during-http-cleanup-preserves-success` instead returns a typed success before entering gated `DisposeAsync`. Firing only the private timer during disposal cancels the linked operation token, not `RequestAborted`. The adapter remains pending without setting a content type or attempting a body write. Once disposal is released and completes exactly once, HTTP returns `200` with the original JSON payload, not a deadline problem.
+
+This is portable adapter evidence, not a hard timeout or JWT, tenant-provider, network abort, or deployment qualification. Small API consumer tests own real authenticated network invocation and cross-tenant business effects.
 
 Run with the repository's pinned SDK:
 
 ```powershell
-dotnet restore tests/Http.ContractTests/Http.ContractTests.csproj --locked-mode
-dotnet build tests/Http.ContractTests/Http.ContractTests.csproj -c Release --no-restore
-dotnet tests/Http.ContractTests/bin/Release/net11.0/Http.ContractTests.dll --output result.json
+dotnet restore Tests/Http.ContractTests/Http.ContractTests.csproj --locked-mode
+dotnet build Tests/Http.ContractTests/Http.ContractTests.csproj -c Release --no-restore
+dotnet Tests/Http.ContractTests/bin/Release/net11.0/Http.ContractTests.dll --output result.json
 ```
 
 The JSON report and process exit code retain each check and any failure.
