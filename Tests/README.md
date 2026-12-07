@@ -3,10 +3,10 @@
 Engine suites are split by component/provider/profile for targeted execution. Record exact Engine revision, dependencies, commands and proof scope. [PlatformQualification](PlatformQualification/README.md) is a separate bounded SDK/platform/third-party smoke executable with pinned packages and explicit Not run cases. Its passes do not establish Engine runtime feature maturity.
 
 ```text
-python tools/verify_w1.py --dotnet D:/Cephalon/.tools/dotnet11/win-x64/dotnet.exe --output .local/w1/new-attempt
+python tools/verify_w1.py --dotnet D:/Cephalon/.tools/dotnet11-ga/win-x64/dotnet.exe --output .local/w1/new-attempt
 ```
 
-The W1 verifier requires a fresh ignored attempt directory, restores the locked solution with the repository's isolated official source, builds Release with warnings as errors and runs [Core](Core.ContractTests/README.md), [Composition](Composition.ContractTests/README.md), [CodeGeneration](CodeGeneration.ContractTests/README.md), [Identity](Identity.ContractTests/README.md) and [Tenancy](Tenancy.ContractTests/README.md), plus the actual compiler-analyzer consumer. Every result/log and source hash is retained. It does not run benchmarks or claim hosted CI/supported-Windows acceptance. For a committed proof, use a clean exact Engine checkout.
+The W1 verifier requires a fresh ignored attempt directory, restores the locked solution with the repository's isolated official source, builds Release with warnings as errors and runs [Core](Core.ContractTests/README.md), [Composition](Composition.ContractTests/README.md), [CodeGeneration](CodeGeneration.ContractTests/README.md), [Identity](Identity.ContractTests/README.md), [Tenancy](Tenancy.ContractTests/README.md) and [Telemetry](Telemetry.ContractTests/README.md), plus the actual compiler-analyzer consumer. Every result/log and source hash is retained. It does not run benchmarks or claim hosted CI/supported-Windows acceptance. For a committed proof, use a clean exact Engine checkout.
 
 The same verifier also runs [HTTP](Http.ContractTests/README.md) and [GraphQL](GraphQL.ContractTests/README.md) adapter contracts. GraphQL tests own a localhost HTTP listener with a synthetic trusted-principal fixture; actual pinned JWT/HTTPS/tenant/storage checks live in the separate Small API consumer. HTTP has no GraphQL runtime dependency. These bounded tests do not execute the original W0 benchmark protocol.
 
