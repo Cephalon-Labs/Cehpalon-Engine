@@ -65,6 +65,20 @@ returns null otherwise. Validation checks syntax, not sender trust. Flags are th
 raw byte, not a sampling decision. The default value and public constructor do
 not validate.
 
+`LocalRootIngressPropagator` is an experimental (M0) `DistributedContextPropagator`
+for ingress. Its extraction returns no parent, trace state or baggage, and never
+reads the carrier. A host that registers it for request ingress, for example as
+the ASP.NET Core `DistributedContextPropagator` service, starts a new local root
+without a link instead of continuing a caller's trace. Dispatch completions then
+capture the local IDs, not caller-chosen ones. This is the draft #18 default for
+callers that are not trusted peers. It applies to every caller, because the type
+cannot identify a trusted peer; continuing a trusted internal parent is not
+supported. Injection is delegated unchanged to the runtime default propagator, or
+to the one passed to the constructor, so this type applies no egress policy. It is
+not wired into adapters or templates and exports nothing. Registering it only in
+the host's service container leaves `DistributedContextPropagator.Current`, which
+outgoing `HttpClient` requests use, unchanged.
+
 ## Dispatch duration
 
 Hosts can subscribe to the `cehpalon.operation.dispatch.duration` histogram on
