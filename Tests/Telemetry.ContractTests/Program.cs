@@ -31,6 +31,7 @@ Task Sync(Action test) { test(); return Task.CompletedTask; }
 const string hostBudgetMeter = "Host.Deployment.Budget";
 var published = new List<(string Meter, string Name, string? Unit, string Kind)>();
 var measurements = new List<(string Meter, string Name, string Tags)>();
+var values = new List<(string Meter, string Name, double Value)>();
 var census = new object();
 string Kind(Instrument instrument) => instrument.GetType().Name.Split('`')[0] + "<" +
     string.Join(",", instrument.GetType().GetGenericArguments().Select(type => type.Name)) + ">";
@@ -41,17 +42,19 @@ string Tags(ReadOnlySpan<KeyValuePair<string, object?>> tags)
     pairs.Sort(StringComparer.Ordinal);
     return string.Join(";", pairs);
 }
-void Measured<T>(Instrument instrument, T value, ReadOnlySpan<KeyValuePair<string, object?>> tags, object? state)
+void Measured<T>(Instrument instrument, T measurement, ReadOnlySpan<KeyValuePair<string, object?>> tags, object? state)
 {
     var row = (instrument.Meter.Name, instrument.Name, Tags(tags));
-    lock (census) measurements.Add(row);
+    var value = Convert.ToDouble(measurement, System.Globalization.CultureInfo.InvariantCulture);
+    lock (census) { measurements.Add(row); values.Add((row.Item1, row.Item2, value)); }
 }
 
 using var listener = new MeterListener();
 listener.InstrumentPublished = (instrument, observer) =>
 {
-    // Engine meters and the one host-selected budget meter. Anything else in the process is out of scope.
-    if (!instrument.Meter.Name.StartsWith("Cehpalon.", StringComparison.Ordinal) && instrument.Meter.Name != hostBudgetMeter)
+    // Engine meters, any Engine-named instrument on another meter, and the host-selected budget meter.
+    if (!instrument.Meter.Name.StartsWith("Cehpalon.", StringComparison.Ordinal) &&
+        !instrument.Name.StartsWith("cehpalon.", StringComparison.Ordinal) && instrument.Meter.Name != hostBudgetMeter)
         return;
     lock (census) published.Add((instrument.Meter.Name, instrument.Name, instrument.Unit, Kind(instrument)));
     observer.EnableMeasurementEvents(instrument);
@@ -141,7 +144,7 @@ var holding = new OperationDispatcher(new OperationRegistryBuilder()
         return OperationResult<int>.Success(request);
     })).Build());
 var held = coreBudget.DispatchAsync<int, int>(holding, "private.hold", 7, privateContext).AsTask();
-listener.RecordObservableInstruments();
+listener.RecordObservableInstruments(); // Collected while the one Core admission is held open.
 release.SetResult();
 Assert((await held).Value == 7);
 
@@ -194,6 +197,7 @@ await Check("telemetry-lifecycle-histogram-uses-only-native-phase-and-outcome-ta
 {
     var rows = Snapshot().Where(row => row.Name == lifecycleHistogram).ToArray();
     Assert(rows.All(row => row.Meter == "Cehpalon.Engine.Composition"));
+    var counts = rows.GroupBy(row => row.Tags).ToDictionary(group => group.Key, group => group.Count());
     var pairs = rows.Select(row =>
     {
         var tags = row.Tags.Split(';');
@@ -208,6 +212,15 @@ await Check("telemetry-lifecycle-histogram-uses-only-native-phase-and-outcome-ta
         "activation/canceled", "activation/fault", "activation/success",
         "disposal/fault", "disposal/success", "rollback/fault", "rollback/success"
     }), "Observed pairs: " + string.Join(",", pairs));
+    // One record per module attempt: 5 activations, 2 aborted ones and their rollbacks, 2 leases disposed.
+    var expectedCounts = new Dictionary<string, int>
+    {
+        ["outcome=success;phase=activation"] = 7, ["outcome=fault;phase=activation"] = 2,
+        ["outcome=canceled;phase=activation"] = 1, ["outcome=success;phase=rollback"] = 2,
+        ["outcome=fault;phase=rollback"] = 1, ["outcome=success;phase=disposal"] = 3, ["outcome=fault;phase=disposal"] = 1
+    };
+    Assert(counts.Count == expectedCounts.Count && expectedCounts.All(pair => counts.GetValueOrDefault(pair.Key) == pair.Value),
+        "Per-pair counts: " + string.Join(",", counts.Select(pair => pair.Key + "=" + pair.Value)));
 }));
 
 await Check("telemetry-budget-gauges-carry-no-tags", () => Sync(() =>
@@ -215,23 +228,40 @@ await Check("telemetry-budget-gauges-carry-no-tags", () => Sync(() =>
     var rows = Snapshot().Where(row => row.Name.StartsWith("cehpalon.operation_budget.", StringComparison.Ordinal)).ToArray();
     Assert(rows.Length == coreGauges.Length + tenantGauges.Length, "One collection per gauge: " + rows.Length);
     Assert(rows.All(row => row.Tags.Length == 0), "Budget gauges must have an empty label set.");
+    Dictionary<string, double> observed;
+    lock (census) observed = values.Where(row => row.Name.StartsWith("cehpalon.operation_budget.", StringComparison.Ordinal))
+        .ToDictionary(row => row.Meter + "/" + row.Name, row => row.Value);
+    var expectedValues = new Dictionary<string, double>
+    {
+        ["Cehpalon.Engine.Core.Budget/cehpalon.operation_budget.active"] = 1,
+        ["Cehpalon.Engine.Core.Budget/cehpalon.operation_budget.capacity"] = 2,
+        ["Cehpalon.Engine.Core.Budget/cehpalon.operation_budget.closed"] = 0,
+        ["Cehpalon.Engine.Tenancy.Budget/cehpalon.operation_budget.active"] = 0,
+        ["Cehpalon.Engine.Tenancy.Budget/cehpalon.operation_budget.capacity"] = 4,
+        ["Cehpalon.Engine.Tenancy.Budget/cehpalon.operation_budget.closed"] = 0,
+        ["Cehpalon.Engine.Tenancy.Budget/cehpalon.operation_budget.active_tenants"] = 0,
+        ["Cehpalon.Engine.Tenancy.Budget/cehpalon.operation_budget.tenant_capacity"] = 2
+    };
+    Assert(observed.Count == expectedValues.Count && expectedValues.All(pair => observed.GetValueOrDefault(pair.Key, -1) == pair.Value),
+        "Gauge values: " + string.Join(",", observed.Select(pair => pair.Key + "=" + pair.Value)));
     Assert(rows.Select(row => row.Meter).Distinct().Order(StringComparer.Ordinal)
         .SequenceEqual(new[] { "Cehpalon.Engine.Core.Budget", "Cehpalon.Engine.Tenancy.Budget" }), "Two budget meter names at most.");
 }));
 
 await Check("telemetry-series-stay-within-the-draft-ceiling", () => Sync(() =>
 {
-    // Native bound: 4 Core outcomes + 3 phases x 3 Composition outcomes + 3 Core and 5 tenant gauge series = 21.
-    // The draft's reserved gauge allowance is 5 names x 2 meters = 10, giving its stated 23; the ceiling is 42.
-    var nativeBound = outcomes.Length + phases.Length * lifecycleOutcomes.Length + coreGauges.Length + tenantGauges.Length;
-    Assert(nativeBound == 21, "Native series bound changed: " + nativeBound);
-    var gaugeAllowance = tenantGauges.Length * 2;
-    Assert(gaugeAllowance == 10 && outcomes.Length + phases.Length * lifecycleOutcomes.Length + gaugeAllowance == 23);
-    var series = Snapshot().Select(row => row.Meter + "/" + row.Name + "{" + row.Tags + "}").Distinct().Count();
+    // Observed: 4 dispatch outcomes + 7 lifecycle pairs + 3 Core and 5 tenant gauges on the default meters.
+    // The other two declared pairs (rollback and disposal canceled) are not produced by Composition today.
+    var rows = Snapshot();
+    var series = rows.Select(row => row.Meter + "/" + row.Name + "{" + row.Tags + "}").Distinct().Count();
     Assert(series == 4 + 7 + 8, "Observed series: " + series);
-    Assert(series <= nativeBound && nativeBound <= 23 && 23 <= 42, "Series must stay under the 42-series ceiling.");
-    Assert(8 + 3 * 8 + gaugeAllowance == 42, "Ceiling: 8 Core outcomes, 3 phases x 8 outcomes and 10 gauge series.");
-    Assert(outcomes.Length <= 8 && lifecycleOutcomes.Length <= 8 && phases.Length <= 3, "Per-histogram value ceilings.");
+    Assert(series <= 42, "Series must stay under the draft's 42-series ceiling.");
+    var dispatchValues = rows.Where(row => row.Name == dispatchHistogram).Select(row => row.Tags).Distinct().Count();
+    var lifecycleRows = rows.Where(row => row.Name == lifecycleHistogram).Select(row => row.Tags.Split(';')).ToArray();
+    Assert(dispatchValues <= 8 && lifecycleRows.Select(tags => tags[0]).Distinct().Count() <= 8 &&
+        lifecycleRows.Select(tags => tags[1]).Distinct().Count() <= 3, "Per-histogram value ceilings.");
+    Assert(rows.Where(row => row.Name.StartsWith("cehpalon.operation_budget.", StringComparison.Ordinal))
+        .Select(row => row.Meter).Distinct().Count() <= 2, "Two budget meter names at most.");
 }));
 
 await Check("telemetry-tag-values-exclude-ids-context-and-errors", () => Sync(() =>
@@ -241,6 +271,35 @@ await Check("telemetry-tag-values-exclude-ids-context-and-errors", () => Sync(()
         Assert(!rendered.Contains(sentinel, StringComparison.OrdinalIgnoreCase), "Metric tags leaked: " + sentinel);
 }));
 
+await Check("telemetry-source-declares-only-the-censused-instruments", () => Sync(() =>
+{
+    // Backstop for instruments this workload cannot publish, such as ones in unreferenced assemblies.
+    var root = new DirectoryInfo(AppContext.BaseDirectory);
+    while (root is not null && !File.Exists(Path.Combine(root.FullName, "Cehpalon.Engine.slnx"))) root = root.Parent;
+    Assert(root is not null, "The Engine checkout root was not found above " + AppContext.BaseDirectory);
+    var pattern = new System.Text.RegularExpressions.Regex(
+        @"\.Create(Histogram|Counter|UpDownCounter|Gauge|ObservableGauge|ObservableCounter|ObservableUpDownCounter)\b");
+    var declarations = Directory.EnumerateFiles(Path.Combine(root!.FullName, "src"), "*.cs", SearchOption.AllDirectories)
+        .Where(path => !path.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar).Any(part => part is "bin" or "obj"))
+        .SelectMany(path => pattern.Matches(File.ReadAllText(path)).Select(match =>
+            Path.GetRelativePath(root.FullName, path).Replace('\\', '/') + ":" + match.Groups[1].Value))
+        .Order(StringComparer.Ordinal).ToArray();
+    Assert(declarations.SequenceEqual(new[]
+    {
+        "src/Cehpalon.Engine.Composition/PlanActivator.cs:Histogram",
+        "src/Cehpalon.Engine.Core/Contracts.cs:ObservableGauge",
+        "src/Cehpalon.Engine.Core/Contracts.cs:ObservableGauge",
+        "src/Cehpalon.Engine.Core/Contracts.cs:ObservableGauge",
+        "src/Cehpalon.Engine.Core/OperationRegistry.cs:Histogram",
+        "src/Cehpalon.Engine.Tenancy/Contracts.cs:ObservableGauge",
+        "src/Cehpalon.Engine.Tenancy/Contracts.cs:ObservableGauge",
+        "src/Cehpalon.Engine.Tenancy/Contracts.cs:ObservableGauge",
+        "src/Cehpalon.Engine.Tenancy/Contracts.cs:ObservableGauge",
+        "src/Cehpalon.Engine.Tenancy/Contracts.cs:ObservableGauge"
+    }), "Instrument declarations in src: " + string.Join(", ", declarations));
+}));
+
+// Runs last: it adds a third budget meter name, outside the default-meter census above.
 await Check("telemetry-host-selected-budget-meter-keeps-names-and-no-tags", () => Sync(() =>
 {
     var before = Snapshot().Count;
