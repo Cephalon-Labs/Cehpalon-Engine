@@ -14,9 +14,9 @@ Rate budgets use ASP.NET Core's built-in rate limiter; the adapter adds no limit
 - calls `UseRateLimiter` after routing (implicit or explicit `UseRouting`), `UseAuthentication` and `UseAuthorization`;
 - calls `RequireRateLimiting(policy)` on the mapped operation.
 
-If `UseRateLimiter` runs before routing, it sees no endpoint policy and admits every request.
+If `UseRateLimiter` runs before routing, the endpoint policy is not applied; only a `GlobalLimiter`, if configured, runs.
 
-Set `RejectionStatusCode = 429` explicitly. The framework default is 503, which clients cannot tell apart from `operation.capacity_exceeded`. The rejection is owned by the host and is not part of the adapter's problem-envelope contract. The body is empty unless the host's `OnRejected` writes one.
+Set `RejectionStatusCode = 429` explicitly. The framework default is 503, which clients cannot tell apart from `operation.capacity_exceeded` by status code. The rejection is owned by the host and is not part of the adapter's problem-envelope contract. The body is empty unless host middleware, such as `OnRejected` or status-code pages, writes one.
 
 A rejected request ends before the adapter reads the body, validates it or resolves the dispatcher. Placed after authorization, the limiter is not applied to unauthenticated requests, which the endpoint rejects anyway.
 

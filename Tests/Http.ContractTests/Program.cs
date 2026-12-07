@@ -839,6 +839,7 @@ await Check("rate-limit-rejection-returns-429-before-body-validation-and-dispatc
         // The empty body is ASP.NET's default rejection (no OnRejected), not an adapter problem envelope.
         Assert(valid.StatusCode == HttpStatusCode.TooManyRequests && body.Length == 0, $"Rejected valid request: {valid.StatusCode} {body}");
         Assert(probe.Calls == 1 && probe.LastInput == new Input("A", 1), "Rejected requests must not dispatch.");
+        // Only the rejected valid request proves this: admitted invalid JSON would also fail before resolution.
         Assert(Volatile.Read(ref resolutions.Value) == 1, "Rejected requests must not resolve the dispatcher: " + resolutions.Value);
         await app.StopAsync();
     }
