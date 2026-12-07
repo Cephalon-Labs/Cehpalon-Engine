@@ -4,6 +4,7 @@ using System.Net.Http.Json;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Threading.RateLimiting;
 using Cehpalon.Engine.Core;
 using Cehpalon.Engine.Transports.Http;
 using Microsoft.AspNetCore.Authorization;
@@ -12,6 +13,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -754,6 +756,115 @@ await Check("response-schema-preserves-root-null-supported-by-actual-success-ser
     var probe = new Probe { NullResult = true }; var context = Context(probe: probe);
     await OperationHttpAdapter.ExecuteAsync(context, binding);
     Assert(context.Response.StatusCode == 200 && probe.Calls == 1 && Body(context) == "null");
+});
+
+// Rate budgets use ASP.NET's built-in rate limiter on the mapped endpoint; the adapter adds no limiter of its own.
+const string ratePolicy = "operation-rate";
+async Task<(WebApplication App, HttpClient Client)> StartRateLimitedAsync(Probe probe, Action<RateLimiterOptions> limiter)
+{
+    var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    builder.Logging.ClearProviders();
+    builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    builder.Services.AddAuthorization();
+    builder.Services.AddSingleton<ITransportOperationDispatcher>(probe);
+    builder.Services.AddRateLimiter(options =>
+    {
+        options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+        limiter(options);
+    });
+    var app = builder.Build();
+    // Trusted fixture principal standing in for host authentication; not a protocol proof.
+    app.Use(async (http, next) =>
+    {
+        var user = http.Request.Headers["X-Fixture-User"].ToString();
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, user.Length == 0 ? "alice" : user)], "fixture"));
+        await next(http);
+    });
+    app.UseAuthorization();
+    app.UseRateLimiter();
+    app.MapOperation("/rated", binding).RequireRateLimiting(ratePolicy);
+    await app.StartAsync();
+    var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    return (app, new HttpClient { BaseAddress = new Uri(address), Timeout = TimeSpan.FromSeconds(15) });
+}
+Task<HttpResponseMessage> PostRated(HttpClient client, string json, params (string Name, string Value)[] headers)
+{
+    var message = new HttpRequestMessage(HttpMethod.Post, "/rated") { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+    foreach (var (name, value) in headers) message.Headers.TryAddWithoutValidation(name, value);
+    return client.SendAsync(message);
+}
+void SingleWindow(FixedWindowRateLimiterOptions window)
+{
+    // One permit per hour: the test never depends on window timing.
+    window.PermitLimit = 1;
+    window.Window = TimeSpan.FromHours(1);
+    window.QueueLimit = 0;
+}
+
+await Check("rate-limited-mapping-keeps-authorization-and-adds-only-limiter-metadata", async () =>
+{
+    var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    builder.Services.AddAuthorization();
+    builder.Services.AddRateLimiter(options => options.AddFixedWindowLimiter(ratePolicy, SingleWindow));
+    await using var app = builder.Build();
+    app.MapOperation("/rated", binding).RequireRateLimiting(ratePolicy);
+    var endpoint = ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints).Single();
+    Assert(endpoint.Metadata.GetMetadata<IAuthorizeData>() is not null, "Authorization metadata must remain.");
+    Assert(endpoint.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName == ratePolicy);
+    Assert(endpoint.Metadata.GetMetadata<HttpMethodMetadata>()?.HttpMethods.SequenceEqual(["POST"]) == true);
+    Assert(!app.Services.GetServices<ITransportOperationDispatcher>().Any(), "Mapping must not resolve a dispatcher.");
+});
+
+await Check("rate-limit-rejection-returns-429-before-body-validation-and-dispatch", async () =>
+{
+    var probe = new Probe();
+    var (app, client) = await StartRateLimitedAsync(probe, options => options.AddFixedWindowLimiter(ratePolicy, SingleWindow));
+    await using (app)
+    using (client)
+    {
+        using var admitted = await PostRated(client, "{\"tenant\":\"A\",\"id\":1}");
+        Assert(admitted.StatusCode == HttpStatusCode.OK && probe.Calls == 1, "First request: " + admitted.StatusCode);
+        // Invalid JSON would be a 400 if the adapter ran; a 429 shows the limiter rejected first.
+        using var invalid = await PostRated(client, "not-json");
+        Assert(invalid.StatusCode == HttpStatusCode.TooManyRequests, "Rejected invalid request: " + invalid.StatusCode);
+        using var valid = await PostRated(client, "{\"tenant\":\"A\",\"id\":2}");
+        var body = await valid.Content.ReadAsStringAsync();
+        Assert(valid.StatusCode == HttpStatusCode.TooManyRequests && body.Length == 0, $"Rejected valid request: {valid.StatusCode} {body}");
+        Assert(probe.Calls == 1 && probe.LastInput == new Input("A", 1), "Rejected requests must not dispatch.");
+        await app.StopAsync();
+    }
+});
+
+await Check("rate-limit-partition-uses-authenticated-principal-not-caller-headers", async () =>
+{
+    var probe = new Probe();
+    var partitions = new ConcurrentQueue<string>();
+    var (app, client) = await StartRateLimitedAsync(probe, options => options.AddPolicy(ratePolicy, http =>
+    {
+        // Partition by the host-authenticated principal; tenant and user headers are caller input, not authority.
+        var key = http.User.Identity?.IsAuthenticated == true ? http.User.Identity.Name ?? "" : "";
+        partitions.Enqueue(key);
+        return RateLimitPartition.GetFixedWindowLimiter(key, _ =>
+        {
+            var window = new FixedWindowRateLimiterOptions();
+            SingleWindow(window);
+            return window;
+        });
+    }));
+    await using (app)
+    using (client)
+    {
+        using var alice = await PostRated(client, "{\"tenant\":\"A\",\"id\":1}");
+        using var spoofed = await PostRated(client, "{\"tenant\":\"B\",\"id\":1}", ("X-Tenant", "B"), ("X-User", "bob"), ("X-Correlation-ID", "fresh"));
+        using var bob = await PostRated(client, "{\"tenant\":\"B\",\"id\":1}", ("X-Fixture-User", "bob"));
+        Assert(alice.StatusCode == HttpStatusCode.OK && spoofed.StatusCode == HttpStatusCode.TooManyRequests &&
+            bob.StatusCode == HttpStatusCode.OK, $"{alice.StatusCode}/{spoofed.StatusCode}/{bob.StatusCode}");
+        Assert(probe.Calls == 2, "Only the two admitted principals dispatch: " + probe.Calls);
+        // ASP.NET may evaluate the partition more than once per request; only the set of keys is contractual.
+        Assert(partitions.Distinct().Order(StringComparer.Ordinal).SequenceEqual(["alice", "bob"]),
+            "Partition keys: " + string.Join(",", partitions));
+        await app.StopAsync();
+    }
 });
 
 var report = new { suite = "Http.ContractTests", total = checks.Count, passed = checks.Count - failures, failed = failures, checks };
