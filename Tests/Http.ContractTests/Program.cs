@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
@@ -878,6 +879,77 @@ await Check("sample-principal-partition-policy-ignores-caller-headers", async ()
     }
 });
 
+const string callerTraceId = "0af7651916cd43dd8448eb211c80319c";
+const string callerTraceParent = "00-" + callerTraceId + "-b7ad6b7169203331-01";
+async Task<IngressObservation> ObserveIngressAsync(bool localRoot)
+{
+    var completions = new ConcurrentQueue<OperationDispatchCompletion>();
+    IngressObservation? seen = null;
+    var registry = new OperationRegistryBuilder().Register<Input, Output>(binding.OperationId, () => new IngressHandler(() =>
+    {
+        var current = Activity.Current;
+        seen = current is null ? null : new IngressObservation(current.TraceId.ToHexString(), current.ParentSpanId,
+            current.HasRemoteParent, current.TraceStateString, current.Baggage.Count(), null, false);
+    })).Build();
+    var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    builder.Logging.ClearProviders();
+    builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    builder.Services.AddSingleton<ITransportOperationDispatcher>(new CoreDispatchBridge(new OperationDispatcher(registry, completions.Enqueue)));
+    // The host registers the ingress propagator; ASP.NET hosting extracts the request parent through it.
+    if (localRoot) builder.Services.AddSingleton<DistributedContextPropagator>(new LocalRootIngressPropagator());
+    builder.Services.AddAuthorization();
+    await using var app = builder.Build();
+    // Trusted fixture principal standing in for host authentication; not a protocol proof.
+    app.Use(async (http, next) =>
+    {
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice")], "fixture"));
+        await next(http);
+    });
+    app.UseAuthorization();
+    app.MapOperation("/traced", binding);
+    using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await app.StartAsync(startup.Token);
+    var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    // No client-side propagation: the only trace headers are the explicit caller-supplied ones below.
+    using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false, ActivityHeadersPropagator = null })
+        { BaseAddress = new Uri(address), Timeout = TimeSpan.FromSeconds(15) };
+    using var request = new HttpRequestMessage(HttpMethod.Post, "/traced")
+        { Content = new StringContent("{\"tenant\":\"A\",\"id\":1}", Encoding.UTF8, "application/json") };
+    request.Headers.TryAddWithoutValidation("traceparent", callerTraceParent);
+    request.Headers.TryAddWithoutValidation("tracestate", "vendor=private");
+    request.Headers.TryAddWithoutValidation("baggage", "private-key=private-value");
+    request.Headers.TryAddWithoutValidation("Request-Id", "|private.1.");
+    request.Headers.TryAddWithoutValidation("Correlation-Context", "private-key=private-value");
+    using var response = await client.SendAsync(request);
+    Assert(response.StatusCode == HttpStatusCode.OK, "Traced request: " + response.StatusCode);
+    var echoed = response.Headers.Contains("traceparent") || response.Headers.Contains("tracestate");
+    var completion = completions.Single();
+    Assert(seen is not null, "The handler must observe the request activity.");
+    return seen! with { CompletionTraceId = completion.TraceId?.ToHexString(), Echoed = echoed };
+}
+
+await Check("local-root-ingress-propagator-ignores-caller-trace-context-on-mapped-operation", async () =>
+{
+    using var listener = new ActivityListener
+    {
+        ShouldListenTo = source => source.Name == "Microsoft.AspNetCore",
+        Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+    };
+    ActivitySource.AddActivityListener(listener);
+    // Control: the default hosting propagator adopts the caller's trace, so the check can detect adoption.
+    var control = await ObserveIngressAsync(localRoot: false);
+    Assert(control.TraceId == callerTraceId && control.HasRemoteParent && control.CompletionTraceId == callerTraceId,
+        "Control host did not adopt the caller trace: " + control);
+    var guarded = await ObserveIngressAsync(localRoot: true);
+    Assert(guarded.TraceId != callerTraceId && guarded.TraceId != new string('0', 32), "Guarded host adopted the caller trace: " + guarded);
+    Assert(guarded.ParentSpanId == default && !guarded.HasRemoteParent && guarded.TraceState is null && guarded.BaggageCount == 0,
+        "Guarded host kept caller parent, state or baggage: " + guarded);
+    // Core captures the local root, so completion IDs are not caller-chosen.
+    Assert(guarded.CompletionTraceId == guarded.TraceId, "Completion trace: " + guarded.CompletionTraceId);
+    // Regression guard only: ASP.NET does not write these response headers today, so no control can show the detector firing.
+    Assert(!control.Echoed && !guarded.Echoed, "Trace context must not be echoed in the response.");
+});
+
 var report = new { suite = "Http.ContractTests", total = checks.Count, passed = checks.Count - failures, failed = failures, checks };
 var reportJson = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
 Console.WriteLine(reportJson);
@@ -1101,5 +1173,17 @@ public sealed class CancelDuringReadStream(CancellationTokenSource source) : Mem
         source.Cancel();
         cancellationToken.ThrowIfCancellationRequested();
         return ValueTask.FromResult(0);
+    }
+}
+
+public sealed record IngressObservation(string TraceId, ActivitySpanId ParentSpanId, bool HasRemoteParent, string? TraceState,
+    int BaggageCount, string? CompletionTraceId, bool Echoed);
+
+sealed class IngressHandler(Action observe) : IOperationHandler<Input, Output>
+{
+    public ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+    {
+        observe();
+        return ValueTask.FromResult(OperationResult<Output>.Success(new Output("traced")));
     }
 }

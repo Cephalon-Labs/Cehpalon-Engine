@@ -1204,6 +1204,59 @@ await Check("completion-log-projects-live-dispatch-without-private-context", asy
     Assert(records.All(record => record!.TimestampUtc.Offset == TimeSpan.Zero && record.DurationMs >= 0));
 });
 
+await Check("local-root-ingress-propagator-extracts-nothing-without-reading-the-carrier", () => Sync(() =>
+{
+    var reads = 0;
+    var carrier = new Dictionary<string, string>
+    {
+        ["traceparent"] = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        ["tracestate"] = "vendor=private",
+        ["baggage"] = "private-key=private-value",
+        ["Request-Id"] = "|private.1.",
+        ["Correlation-Context"] = "private-key=private-value",
+    };
+    void Getter(object? source, string name, out string? value, out IEnumerable<string>? values)
+    {
+        reads++;
+        value = ((Dictionary<string, string>)source!).GetValueOrDefault(name);
+        values = null;
+    }
+    var propagator = new LocalRootIngressPropagator();
+    // The control proves the carrier would be adopted by the runtime default.
+    DistributedContextPropagator.CreateDefaultPropagator().ExtractTraceIdAndState(carrier, Getter, out var controlId, out _);
+    Assert(controlId == carrier["traceparent"] && reads > 0, "Control propagator did not read the carrier.");
+    reads = 0;
+    propagator.ExtractTraceIdAndState(carrier, Getter, out var traceId, out var traceState);
+    var baggage = propagator.ExtractBaggage(carrier, Getter);
+    Assert(traceId is null && traceState is null && baggage is null, "Ingress context was extracted.");
+    propagator.ExtractTraceIdAndState(null, null, out traceId, out traceState);
+    Assert(traceId is null && traceState is null && propagator.ExtractBaggage(null, null) is null && reads == 0,
+        "The carrier must not be read: " + reads);
+}));
+
+await Check("local-root-ingress-propagator-delegates-injection-unchanged", () => Sync(() =>
+{
+    try { _ = new LocalRootIngressPropagator(null!); throw new Exception("Null egress accepted."); }
+    catch (ArgumentNullException) { }
+    var egress = DistributedContextPropagator.CreateDefaultPropagator();
+    var propagator = new LocalRootIngressPropagator(egress);
+    Assert(propagator.Fields.SequenceEqual(egress.Fields), "Fields must match the egress propagator.");
+    using var activity = new Activity("egress").SetIdFormat(ActivityIdFormat.W3C).Start();
+    activity.TraceStateString = "vendor=value";
+    activity.AddBaggage("key", "value");
+    Dictionary<string, string> Inject(DistributedContextPropagator source)
+    {
+        var headers = new Dictionary<string, string>();
+        source.Inject(activity, headers, (target, name, value) => ((Dictionary<string, string>)target!)[name] = value);
+        return headers;
+    }
+    var (expected, actual) = (Inject(egress), Inject(propagator));
+    Assert(expected.Count > 0 && expected.OrderBy(pair => pair.Key, StringComparer.Ordinal)
+        .SequenceEqual(actual.OrderBy(pair => pair.Key, StringComparer.Ordinal)), "Injection changed.");
+    Assert(actual["traceparent"] == activity.Id, "Injected traceparent must be the current activity.");
+    Assert(typeof(LocalRootIngressPropagator).IsSealed);
+}));
+
 var output = new
 {
     observedAtUtc = DateTimeOffset.UtcNow,
