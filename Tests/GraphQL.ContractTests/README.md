@@ -22,7 +22,7 @@ A third run puts a shared one-slot Core `OperationConcurrencyBudget` around regi
 
 Three rate-budget checks use ASP.NET Core's built-in limiter on the mapped GraphQL endpoint:
 
-- Compared with the same mapping without a limiter, `RequireRateLimiting` keeps every endpoint metadata item and adds only `EnableRateLimitingAttribute` with the named policy. A counting transient dispatcher registration shows that mapping resolves no dispatcher.
+- Compared with the same mapping without a limiter, `RequireRateLimiting` keeps every endpoint metadata type and adds only `EnableRateLimitingAttribute` with the named policy. A counting transient dispatcher registration shows that building the app and enumerating its endpoint resolve no dispatcher; no request is sent in this check.
 - Over loopback, with an explicit 429 rejection code, a one-permit fixed window admits one request whose two aliases both dispatch. The limiter counts HTTP requests, not fields. A `text/plain` request is then rejected with 429 rather than the adapter's 415, so the limiter runs before the adapter guard. A valid request also receives 429. Its empty body is ASP.NET's default rejection, not a GraphQL error envelope. Rejected requests neither resolve nor call the dispatcher.
 - A sample host policy, not Engine behavior, partitions by the fixture-authenticated principal and puts unauthenticated callers in a separate `anonymous` partition. The adapter's own 401 runs after the limiter, so an anonymous request consumes only the anonymous permit: the next one gets 429, while `alice` and `bob` are still admitted. Tenant, user and correlation headers neither create a new partition nor grant extra permits.
 

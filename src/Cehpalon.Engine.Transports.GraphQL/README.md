@@ -22,7 +22,7 @@ Rate budgets use ASP.NET Core's built-in rate limiter; the adapter adds no limit
 - calls `UseRateLimiter` after routing (implicit or explicit `UseRouting`) and host authentication;
 - calls `RequireRateLimiting(policy)` on the mapped endpoint.
 
-If `UseRateLimiter` runs before routing, the endpoint policy is not applied; only a `GlobalLimiter`, if configured, runs. Set `RejectionStatusCode = 429` explicitly. The framework default is 503. A rejection is an HTTP-level response owned by the host, not a GraphQL error envelope. Its body is empty unless host middleware, such as `OnRejected` or status-code pages, writes one. A rejected request ends before the adapter's method, authentication, media-type and size checks, before body parsing, and before any dispatcher resolution.
+If `UseRateLimiter` runs before routing, the endpoint policy is not applied; only a `GlobalLimiter`, if configured, runs. Set `RejectionStatusCode = 429` explicitly. The framework default is 503. A rejection is an HTTP-level response owned by the host, not a GraphQL error envelope. Its body is empty unless host middleware, such as `OnRejected` or status-code pages, writes one. For a request that reaches the endpoint, a rejection ends it before the adapter's method, authentication, media-type and size checks, before body parsing, and before any dispatcher resolution. A method that routing itself rejects never reaches the limiter.
 
 The limiter counts HTTP requests, not GraphQL fields. One admitted request can dispatch several aliased fields, up to the cost limits above. Per-field capacity remains the job of `OperationConcurrencyBudget`, whose rejection is an HTTP 200 field error with `operation.capacity_exceeded`.
 

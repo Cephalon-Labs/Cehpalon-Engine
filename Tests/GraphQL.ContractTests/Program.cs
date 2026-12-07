@@ -687,6 +687,7 @@ await Check("graphql-rate-limited-mapping-adds-only-limiter-metadata-without-res
     Assert(added.SequenceEqual([typeof(EnableRateLimitingAttribute).FullName!]), "Unexpected added metadata: " + string.Join(", ", added));
     var policy = ((IEndpointRouteBuilder)limited).DataSources.SelectMany(source => source.Endpoints).Single()
         .Metadata.GetMetadata<EnableRateLimitingAttribute>()!.PolicyName;
+    // Neither app is started: this only shows that Build() and endpoint enumeration resolve no dispatcher.
     Assert(policy == graphQLRatePolicy && resolutions.Value == 0, $"Policy {policy}; resolutions {resolutions.Value}.");
 });
 
