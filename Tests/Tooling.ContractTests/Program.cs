@@ -563,6 +563,89 @@ Check("publication-io-failure-cleans-owned-stage-without-publishing", () =>
     AssertNoPublish(parent, target);
 });
 
+// Win32 ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION as surfaced by Directory.Move
+// when another process briefly holds a file inside the staging directory open. Only
+// Windows retries them; elsewhere the same HRESULT is a real EACCES/EPERM.
+const string FixedPathIo = """{"success":false,"code":"path.io","message":"The source, configuration or output path could not be safely read or written."}""";
+foreach (var (label, hresult) in new[] { ("access-denied", unchecked((int)0x80070005)), ("sharing-violation", unchecked((int)0x80070020)) })
+{
+    Check("transient-publication-" + label + "-is-retried-on-windows-only", () =>
+    {
+        var parent = Scope();
+        var target = Path.Combine(parent, "output");
+        var physical = new PhysicalToolingFileSystem();
+        var moves = 0;
+        var fileSystem = new DelegatingFileSystem(physical.WriteAllBytes, (source, destination) =>
+        {
+            if (++moves <= 2) throw new IOException("SUPER_SECRET_IO_MESSAGE", hresult);
+            physical.MoveDirectory(source, destination);
+        });
+        var result = Invoke(NewArguments(target), fileSystem);
+        Assert(!(result.Output + result.Error).Contains("SUPER_SECRET_IO_MESSAGE", StringComparison.Ordinal));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert(result.Code == 0 && result.Error.Length == 0, "Transient publication denial was not retried: " + result.Error);
+            Assert(moves == 3, "Expected two denied attempts and one successful publication; got " + moves);
+            Assert(Directory.EnumerateFiles(target).Select(Path.GetFileName).Order(StringComparer.Ordinal).SequenceEqual(expectedFiles),
+                "Retried publication did not produce the exact scaffold.");
+            Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([target]), "Retried publication left staging residue.");
+        }
+        else
+        {
+            Assert(moves == 1, "Non-Windows publication denials must not be retried; got " + moves);
+            Assert(result.Code == 3 && result.Output.Length == 0 && result.Error == FixedPathIo + Environment.NewLine,
+                "Expected the fixed path.io stderr line without exception details.");
+            AssertNoPublish(parent, target);
+        }
+    });
+}
+
+Check("persistent-publication-denial-is-bounded-and-cleans-owned-stage", () =>
+{
+    var parent = Scope();
+    var target = Path.Combine(parent, "output");
+    var physical = new PhysicalToolingFileSystem();
+    var moves = 0;
+    var fileSystem = new DelegatingFileSystem(physical.WriteAllBytes, (_, _) =>
+    {
+        moves++;
+        throw new IOException("SUPER_SECRET_IO_MESSAGE", unchecked((int)0x80070005));
+    });
+    var result = Invoke(NewArguments(target), fileSystem);
+    var expectedMoves = OperatingSystem.IsWindows() ? CliApplication.PublishAttempts : 1;
+    Assert(CliApplication.PublishAttempts > 1 && moves == expectedMoves,
+        $"Expected {expectedMoves} bounded publication attempts; got {moves}.");
+    Assert(result.Code == 3 && result.Output.Length == 0);
+    Assert(result.Error == FixedPathIo + Environment.NewLine, "Expected the fixed path.io stderr line without exception details.");
+    AssertNoPublish(parent, target);
+});
+
+Check("publication-retry-rechecks-destination-before-each-attempt", () =>
+{
+    var parent = Scope();
+    var target = Path.Combine(parent, "output");
+    var physical = new PhysicalToolingFileSystem();
+    var moves = 0;
+    var fileSystem = new DelegatingFileSystem(physical.WriteAllBytes, (_, destination) =>
+    {
+        moves++;
+        Directory.CreateDirectory(destination);
+        File.WriteAllBytes(Path.Combine(destination, "outsider.bin"), [7, 255, 13, 10, 0]);
+        throw new IOException("SUPER_SECRET_IO_MESSAGE", unchecked((int)0x80070005));
+    });
+    var result = Invoke(NewArguments(target), fileSystem);
+    Assert(moves == 1, "A destination created between attempts must stop the retry; got " + moves);
+    Assert(result.Code == 3 && result.Output.Length == 0);
+    using var error = JsonDocument.Parse(result.Error);
+    // Windows re-checks and reports the new destination; elsewhere the denial is not retried.
+    var expectedCode = OperatingSystem.IsWindows() ? "path.exists" : "path.io";
+    Assert(error.RootElement.GetProperty("code").GetString() == expectedCode, "Expected " + expectedCode + " after a denied attempt created the destination.");
+    Assert(!result.Error.Contains("SUPER_SECRET_IO_MESSAGE", StringComparison.Ordinal));
+    Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([target]), "Owned staging was retained after the collision.");
+    Assert(Directory.EnumerateFileSystemEntries(target).Count() == 1
+        && File.ReadAllBytes(Path.Combine(target, "outsider.bin")).SequenceEqual(new byte[] { 7, 255, 13, 10, 0 }), "Outsider target was damaged.");
+});
+
 Check("unexpected-staging-entry-retains-stage-and-outsider-bytes", () =>
 {
     var parent = Scope();
@@ -1650,6 +1733,10 @@ Check("small-api-publication-io-failure-cleans-owned-stage-and-allows-retry", ()
     SameSnapshot(staged!, target);
 });
 
+// Keep the fixtures only when a check failed, for investigation; otherwise remove the
+// whole run root. Removal is retried because a scanner can briefly hold fixture files.
+var fixtureCleanup = failures != 0 ? "retained: checks failed" : RemoveFixtureRoot(runRoot);
+
 var output = new
 {
     schemaVersion = 1,
@@ -1659,6 +1746,7 @@ var output = new
     architecture = RuntimeInformation.ProcessArchitecture.ToString(),
     scope = "Experimental portable CLI contracts: parsing, deterministic file generation, non-destructive path handling and config validation. Not generated-consumer compilation, real transports/providers, deployment qualification, full tooling acceptance or performance proof.",
     fixtureRoot = runRoot,
+    fixtureCleanup,
     passed = checks.Count - failures,
     failed = failures,
     tests = checks
@@ -1673,6 +1761,25 @@ if (outputArgument is not null)
 }
 Console.WriteLine(json);
 return failures == 0 ? 0 : 1;
+
+static string RemoveFixtureRoot(string root)
+{
+    // Directory.Delete removes symlinks and junctions without following them.
+    for (var attempt = 1; ; attempt++)
+    {
+        try
+        {
+            Directory.Delete(root, recursive: true);
+            return "removed";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            if (!Directory.Exists(root)) return "removed";
+            if (attempt == 10) return "retained: removal failed";
+            Thread.Sleep(50 * attempt);
+        }
+    }
+}
 
 static string FindEngineRoot()
 {
