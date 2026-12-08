@@ -78,8 +78,9 @@ as OpenTelemetry's ASP.NET Core instrumentation or an `OnActivityImport`
 diagnostic subscriber, can re-parent the request or set baggage. The host must
 configure it separately. This is the draft #18 default for
 callers that are not trusted peers. It applies to every caller, because the type
-cannot identify a trusted peer; continuing a trusted internal parent is not
-supported. Injection is delegated unchanged to the runtime default propagator, or
+cannot identify a trusted peer. The trusted-peer branch is the separate, opt-in
+`TrustedPeerTraceContinuation` step in the HTTP transport (ADR-0056 mechanism B).
+Injection is delegated unchanged to the runtime default propagator, or
 to the one passed to the constructor, so this type applies no egress policy. It is
 not wired into adapters or templates and exports nothing. Registering it only in
 the host's service container leaves `DistributedContextPropagator.Current`, which

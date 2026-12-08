@@ -1,9 +1,12 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Threading.RateLimiting;
@@ -766,6 +769,75 @@ void AssertFieldError((HttpStatusCode Status, string Body) response, string alia
         && error.GetProperty("message").GetString() == message
         && !body.Contains("private", StringComparison.Ordinal), body);
 }
+// ADR-0056 mechanism B through GraphQL. TLS and the allowlist decision are covered by the HTTP contract tests;
+// here a fixture places a certificate on the connection, as the handshake would, to show how sibling fields see it.
+await Check("trusted-peer-step-gives-sibling-graphql-aliases-one-continued-context-without-extra-dispatch", async () =>
+{
+    using var hosting = new ActivityListener
+    {
+        ShouldListenTo = source => source.Name == "Microsoft.AspNetCore",
+        Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+    };
+    ActivitySource.AddActivityListener(hosting);
+    using var peerKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+    using var peer = new CertificateRequest("CN=graphql-fixture-peer", peerKey, HashAlgorithmName.SHA256)
+        .CreateSelfSigned(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow.AddHours(1));
+    var peerThumb = peer.GetCertHashString(HashAlgorithmName.SHA256);
+    var observed = new ConcurrentQueue<PeerField>();
+    var completions = new ConcurrentQueue<OperationDispatchCompletion>();
+    var registry = new OperationRegistryBuilder().Register<Request, Response>(binding.OperationId, () => new PeerFieldHandler(observed)).Build();
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    host.Services.AddSingleton<ITransportOperationDispatcher>(new CoreDispatchBridge(new OperationDispatcher(registry, completions.Enqueue)));
+    host.Services.AddSingleton<DistributedContextPropagator>(new LocalRootIngressPropagator());
+    host.Services.AddCehpalonGraphQL(new GraphQLOperationCatalog.Builder().AddQuery("catalogItem", binding).Build());
+    using var continuation = new TrustedPeerTraceContinuation("Cehpalon.Tests.TrustedPeer.GraphQL",
+        certificate => certificate.GetCertHashString(HashAlgorithmName.SHA256) == peerThumb);
+    await using var app = host.Build();
+    app.Use(async (http, next) =>
+    {
+        // Fixture stand-ins: the handshake certificate and host authentication.
+        if (http.Request.Headers.ContainsKey("X-Fixture-Peer")) http.Connection.ClientCertificate = peer;
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", "fixture")], "test-fixture"));
+        await next(http);
+    });
+    app.UseTrustedPeerTraceContinuation(continuation);
+    app.MapCehpalonGraphQL();
+    using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await app.StartAsync(startup.Token);
+    var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false, ActivityHeadersPropagator = null })
+        { BaseAddress = new Uri(address), Timeout = TimeSpan.FromSeconds(15) };
+    const string callerTrace = "4bf92f3577b34da6a3ce929d0e0e4736";
+    const string callerSpan = "00f067aa0ba902b7";
+    async Task<PeerField[]> SendAsync(bool asPeer)
+    {
+        observed.Clear();
+        completions.Clear();
+        using var message = new HttpRequestMessage(HttpMethod.Post, "/graphql")
+            { Content = new StringContent(Envelope(twoAliases), Encoding.UTF8, "application/json") };
+        message.Headers.TryAddWithoutValidation("traceparent", $"00-{callerTrace}-{callerSpan}-01");
+        if (asPeer) message.Headers.TryAddWithoutValidation("X-Fixture-Peer", "1");
+        using var response = await loopback.SendAsync(message);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert(response.StatusCode == HttpStatusCode.OK && body.Contains("\"left\"") && body.Contains("\"right\""), body);
+        Assert(!response.Headers.Contains("traceparent") && !response.Headers.Contains("tracestate"), "Trace context echoed.");
+        var fields = observed.ToArray();
+        Assert(fields.Length == 2 && completions.Count == 2, $"Expected two field dispatches; got {fields.Length} and {completions.Count}.");
+        Assert(fields.Select(field => field.SpanId).Distinct().Count() == 1, "Sibling fields saw different request activities.");
+        Assert(completions.All(completion => completion.TraceId?.ToHexString() == fields[0].TraceId && completion.SpanId == fields[0].SpanId),
+            "Completions did not carry the request activity.");
+        return fields;
+    }
+    var continued = await SendAsync(asPeer: true);
+    Assert(continued.All(field => field.TraceId == callerTrace && field.ParentSpanId == callerSpan && field.HasRemoteParent
+        && field.Source == continuation.Source.Name), "Allowlisted peer was not continued: " + string.Join("; ", continued.Select(f => f.ToString())));
+    var local = await SendAsync(asPeer: false);
+    Assert(local.All(field => field.TraceId != callerTrace && !field.HasRemoteParent && field.Source == "Microsoft.AspNetCore"),
+        "A request without the peer certificate adopted the caller trace.");
+});
+
 var report=new { scope="Experimental loopback HTTP adapter fixture; no JWT/IdP, tenant authority, TLS or supported-Windows proof",passed=checks.Count-failed,failed,checks };
 var json=JsonSerializer.Serialize(report,new JsonSerializerOptions{WriteIndented=true});
 var output=args.FirstOrDefault(arg=>arg.StartsWith("--output="))?[9..];
@@ -1088,5 +1160,18 @@ public sealed class RateProbe : ITransportOperationDispatcher
         Interlocked.Increment(ref calls);
         var input = (Request)(object)request!;
         return ValueTask.FromResult(OperationResult<TResponse>.Success((TResponse)(object)new Response(input.Tenant, input.Id, "rated")));
+    }
+}
+
+public sealed record PeerField(string TraceId, ActivitySpanId SpanId, string ParentSpanId, bool HasRemoteParent, string Source);
+
+sealed class PeerFieldHandler(ConcurrentQueue<PeerField> observed) : IOperationHandler<Request, Response>
+{
+    public ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token)
+    {
+        if (Activity.Current is { } activity)
+            observed.Enqueue(new(activity.TraceId.ToHexString(), activity.SpanId, activity.ParentSpanId.ToHexString(),
+                activity.HasRemoteParent, activity.Source.Name));
+        return ValueTask.FromResult(OperationResult<Response>.Success(new(request.Tenant, request.Id, "peer")));
     }
 }

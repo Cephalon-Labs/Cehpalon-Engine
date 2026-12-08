@@ -2,8 +2,11 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Json;
+using System.Net.Security;
 using System.Runtime.CompilerServices;
 using System.Security.Claims;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Threading.RateLimiting;
@@ -15,8 +18,11 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.Server.Kestrel.Https;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -950,6 +956,391 @@ await Check("local-root-ingress-propagator-ignores-caller-trace-context-on-mappe
     Assert(!control.Echoed && !guarded.Echoed, "Trace context must not be echoed in the response.");
 });
 
+string PeerTraceParent(string flags) =>
+    $"00-{ActivityTraceId.CreateRandom().ToHexString()}-{ActivitySpanId.CreateRandom().ToHexString()}-{flags}";
+
+HttpClient PeerClient(PeerPki pki, X509Certificate2? certificate, Version version)
+{
+    var handler = new SocketsHttpHandler
+    {
+        UseProxy = false,
+        // No client-side propagation: the only trace headers are the explicit caller-supplied ones.
+        ActivityHeadersPropagator = null,
+        MaxConnectionsPerServer = 1,
+        PooledConnectionLifetime = Timeout.InfiniteTimeSpan,
+    };
+    var serverThumb = PeerPki.Thumb(pki.Server);
+    handler.SslOptions.RemoteCertificateValidationCallback = (_, server, _, _) => server is X509Certificate2 x && PeerPki.Thumb(x) == serverThumb;
+    if (certificate is not null)
+    {
+        handler.SslOptions.ClientCertificates = [certificate];
+        handler.SslOptions.LocalCertificateSelectionCallback = (_, _, _, _, _) => certificate;
+    }
+    return new HttpClient(handler)
+    {
+        DefaultRequestVersion = version,
+        DefaultVersionPolicy = HttpVersionPolicy.RequestVersionExact,
+        Timeout = TimeSpan.FromSeconds(15),
+    };
+}
+
+HttpRequestMessage PeerRequest(Uri baseUri, int id, string traceparent)
+{
+    var request = new HttpRequestMessage(HttpMethod.Post, new Uri(baseUri, "/peer"))
+        { Content = new StringContent("{\"tenant\":\"A\",\"id\":" + id + "}", Encoding.UTF8, "application/json") };
+    request.Headers.TryAddWithoutValidation("x-fixture-id", id.ToString());
+    request.Headers.TryAddWithoutValidation("traceparent", traceparent);
+    return request;
+}
+
+async Task<int> PeerRawHttp11Async(Uri baseUri, PeerPki pki, X509Certificate2 certificate, int id, string[] traceparents)
+{
+    using var tcp = new System.Net.Sockets.TcpClient();
+    await tcp.ConnectAsync(baseUri.Host, baseUri.Port).WaitAsync(TimeSpan.FromSeconds(15));
+    await using var tls = new SslStream(tcp.GetStream());
+    var serverThumb = PeerPki.Thumb(pki.Server);
+    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+    {
+        TargetHost = "localhost",
+        ClientCertificates = [certificate],
+        LocalCertificateSelectionCallback = (_, _, _, _, _) => certificate,
+        RemoteCertificateValidationCallback = (_, server, _, _) => server is X509Certificate2 x && PeerPki.Thumb(x) == serverThumb,
+        ApplicationProtocols = [SslApplicationProtocol.Http11],
+    }).WaitAsync(TimeSpan.FromSeconds(15));
+    var body = "{\"tenant\":\"A\",\"id\":" + id + "}";
+    var request = new StringBuilder()
+        .Append("POST /peer HTTP/1.1\r\nHost: ").Append(baseUri.Authority)
+        .Append("\r\nContent-Type: application/json\r\nContent-Length: ").Append(Encoding.UTF8.GetByteCount(body))
+        .Append("\r\nConnection: close\r\nx-fixture-id: ").Append(id).Append("\r\n");
+    // Separate header fields, which HttpClient would fold into one comma-joined line.
+    foreach (var value in traceparents) request.Append("traceparent: ").Append(value).Append("\r\n");
+    request.Append("\r\n").Append(body);
+    await tls.WriteAsync(Encoding.ASCII.GetBytes(request.ToString()));
+    using var reader = new StreamReader(tls, Encoding.ASCII);
+    var statusLine = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15)) ?? "";
+    return int.Parse(statusLine.Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture);
+}
+
+// ADR-0056 mechanism B: trusted-peer trace continuation over loopback HTTPS with real client certificates.
+var peerPki = PeerPki.Create();
+var peerAllowlist = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+peerAllowlist[PeerPki.Thumb(peerPki.Allowed)] = 0;
+const string peerSourceName = "Cehpalon.Tests.TrustedPeer";
+
+async Task<PeerHost> StartPeerHostAsync(Func<Input, CancellationToken, ValueTask>? during = null,
+    Func<X509Certificate2, bool>? isAllowlistedPeer = null)
+{
+    var host = new PeerHost();
+    var registry = new OperationRegistryBuilder().Register<Input, Output>(binding.OperationId,
+        () => new PeerHandler(host, during)).Build();
+    var builder = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    builder.Logging.ClearProviders();
+    builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0, listen =>
+    {
+        listen.Protocols = HttpProtocols.Http1AndHttp2;
+        listen.UseHttps(https =>
+        {
+            https.ServerCertificate = peerPki.Server;
+            https.ClientCertificateMode = ClientCertificateMode.AllowCertificate;
+            https.ClientCertificateValidation = (certificate, _, _) => peerPki.Validate(certificate);
+        });
+    }));
+    builder.Services.AddSingleton<ITransportOperationDispatcher>(new CoreDispatchBridge(new OperationDispatcher(registry, host.Completions.Enqueue)));
+    builder.Services.AddSingleton<DistributedContextPropagator>(new LocalRootIngressPropagator());
+    builder.Services.AddAuthorization();
+    host.Continuation = new TrustedPeerTraceContinuation(peerSourceName,
+        isAllowlistedPeer ?? (certificate => peerAllowlist.ContainsKey(PeerPki.Thumb(certificate))));
+    host.App = builder.Build();
+    host.App.Use(async (http, next) =>
+    {
+        // Fixture bookkeeping only: which connection served which request, and what is current once the step returns.
+        var id = http.Request.Headers["x-fixture-id"].ToString();
+        var hostingActivity = http.Features.Get<IHttpActivityFeature>()?.Activity;
+        if (id.Length > 0)
+        {
+            host.Connections[id] = http.Connection.Id;
+            host.HostingActivityPresent[id] = hostingActivity is not null;
+        }
+        // Regression guard only: an async step's AsyncLocal writes cannot reach this middleware anyway.
+        try { await next(http); }
+        finally { if (id.Length > 0) host.CurrentAfterStep[id] = ReferenceEquals(Activity.Current, hostingActivity); }
+    });
+    // Trusted fixture principal standing in for host authentication; not a protocol proof.
+    host.App.Use(async (http, next) =>
+    {
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim(ClaimTypes.Name, "alice")], "fixture"));
+        await next(http);
+    });
+    host.App.UseTrustedPeerTraceContinuation(host.Continuation);
+    host.App.UseAuthorization();
+    host.App.MapOperation("/peer", binding);
+    using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await host.App.StartAsync(startup.Token);
+    host.Uri = new Uri(host.App.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single());
+    return host;
+}
+
+var peerRequestIds = 0;
+async Task<PeerResult> SendPeerAsync(PeerHost host, HttpClient client, string[]? traceparents, params (string Name, string Value)[] extra)
+{
+    var id = Interlocked.Increment(ref peerRequestIds);
+    using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(host.Uri, "/peer"))
+    {
+        Version = client.DefaultRequestVersion,
+        VersionPolicy = client.DefaultVersionPolicy,
+        Content = new StringContent("{\"tenant\":\"A\",\"id\":" + id + "}", Encoding.UTF8, "application/json"),
+    };
+    request.Headers.TryAddWithoutValidation("x-fixture-id", id.ToString());
+    foreach (var value in traceparents ?? []) request.Headers.TryAddWithoutValidation("traceparent", value);
+    foreach (var (name, value) in extra) request.Headers.TryAddWithoutValidation(name, value);
+    using var response = await client.SendAsync(request);
+    var echoed = response.Headers.Any(header => header.Key.Equals("traceparent", StringComparison.OrdinalIgnoreCase) ||
+        header.Key.Equals("tracestate", StringComparison.OrdinalIgnoreCase) || header.Key.Equals("baggage", StringComparison.OrdinalIgnoreCase));
+    host.Observations.TryGetValue(id, out var observation);
+    return new PeerResult(id, response.StatusCode, response.Version, observation, echoed);
+}
+
+ActivityListener ListenHosting(ActivitySamplingResult result)
+{
+    var listener = new ActivityListener
+    {
+        ShouldListenTo = source => source.Name == "Microsoft.AspNetCore",
+        Sample = (ref ActivityCreationOptions<ActivityContext> _) => result,
+    };
+    ActivitySource.AddActivityListener(listener);
+    return listener;
+}
+
+void AssertContinued(PeerHost host, PeerResult result, string traceparent, bool recorded)
+{
+    var seen = result.Observation;
+    Assert(result.Status == HttpStatusCode.OK && seen is not null, "Continued request: " + result);
+    Assert(seen!.TraceId == traceparent[3..35] && seen.ParentSpanId.ToHexString() == traceparent[36..52] && seen.HasRemoteParent,
+        "Not continued as a remote parent: " + seen);
+    Assert(seen.Source == peerSourceName && seen.OperationName == TrustedPeerTraceContinuation.ActivityName, "Activity owner: " + seen);
+    Assert(seen.Recorded == recorded, $"Recorded must follow local policy ({recorded}): " + seen);
+    Assert(seen.TraceState is null && seen.BaggageCount == 0 && !result.Echoed, "State, baggage or echo leaked: " + seen);
+    var completion = host.Completions.Single(c => c.SpanId == seen.SpanId);
+    Assert(completion.TraceId?.ToHexString() == seen.TraceId, "Completion did not carry the continued trace.");
+}
+
+void AssertLocal(PeerHost host, PeerResult result, params string[] callerValues)
+{
+    var seen = result.Observation;
+    Assert(result.Status == HttpStatusCode.OK && seen is not null, "Local request: " + result);
+    var callerTraces = callerValues.Where(value => value.Length >= 35).Select(value => value[3..35]).ToArray();
+    Assert(!callerTraces.Contains(seen!.TraceId) && !seen.HasRemoteParent && seen.Source == "Microsoft.AspNetCore",
+        "Fallback adopted caller context: " + seen);
+    Assert(!result.Echoed, "Trace context echoed.");
+    var completion = host.Completions.Single(c => c.SpanId == seen.SpanId);
+    Assert(completion.TraceId?.ToHexString() == seen.TraceId && !callerTraces.Contains(seen.TraceId), "Completion trace was caller-chosen.");
+}
+
+await Check("trusted-peer-step-continues-allowlisted-parent-as-remote-with-local-flags", async () =>
+{
+    using var hosting = ListenHosting(ActivitySamplingResult.AllDataAndRecorded);
+    await using var host = await StartPeerHostAsync();
+    using var client = PeerClient(peerPki, peerPki.Allowed, HttpVersion.Version11);
+    foreach (var flags in new[] { "00", "01" })
+    {
+        var value = PeerTraceParent(flags);
+        var result = await SendPeerAsync(host, client, [value], ("tracestate", "vendor=private"), ("baggage", "private-key=private-value"));
+        // Hosting recorded its local root, so the continued activity is recorded whatever the caller's flag says.
+        AssertContinued(host, result, value, recorded: true);
+    }
+    Assert(host.Completions.Count == 2, "Continuation must add no dispatch.");
+});
+
+await Check("trusted-peer-step-keeps-continuity-when-local-policy-does-not-record", async () =>
+{
+    foreach (var hostingResult in new ActivitySamplingResult?[] { ActivitySamplingResult.PropagationData, null })
+    {
+        using var hosting = hostingResult is { } sampled ? ListenHosting(sampled) : null;
+        await using var host = await StartPeerHostAsync();
+        using var client = PeerClient(peerPki, peerPki.Allowed, HttpVersion.Version11);
+        foreach (var flags in new[] { "00", "01" })
+        {
+            var value = PeerTraceParent(flags);
+            var result = await SendPeerAsync(host, client, [value]);
+            AssertContinued(host, result, value, recorded: false);
+            Assert(host.HostingActivityPresent[result.Id.ToString()] == hostingResult.HasValue,
+                "Hosting activity presence did not match the sampling mode " + hostingResult);
+        }
+    }
+});
+
+await Check("trusted-peer-step-falls-back-to-local-root-for-unproven-peers-and-values", async () =>
+{
+    using var hosting = ListenHosting(ActivitySamplingResult.AllDataAndRecorded);
+    await using var host = await StartPeerHostAsync();
+    using var allowed = PeerClient(peerPki, peerPki.Allowed, HttpVersion.Version11);
+    using var other = PeerClient(peerPki, peerPki.NotAllowed, HttpVersion.Version11);
+    using var anonymous = PeerClient(peerPki, null, HttpVersion.Version11);
+    var valid = PeerTraceParent("01");
+    AssertLocal(host, await SendPeerAsync(host, anonymous, [valid]), valid);
+    AssertLocal(host, await SendPeerAsync(host, other, [valid]), valid);
+    // Placement and forwarded identity headers on a connection that is not allowlisted have no effect.
+    AssertLocal(host, await SendPeerAsync(host, other, [valid], ("X-Forwarded-For", "127.0.0.1"), ("X-Forwarded-Proto", "https"),
+        ("X-Forwarded-Client-Cert", "Hash=" + PeerPki.Thumb(peerPki.Allowed)), ("X-Client-Cert", Convert.ToBase64String(peerPki.Allowed.RawData))), valid);
+    AssertLocal(host, await SendPeerAsync(host, allowed, null));
+    foreach (var invalid in new[] { "00-zz" + new string('0', 50), "ff" + valid[2..], valid + "0", valid.ToUpperInvariant() })
+        AssertLocal(host, await SendPeerAsync(host, allowed, [invalid]), invalid);
+    var first = PeerTraceParent("01");
+    var second = PeerTraceParent("01");
+    AssertLocal(host, await SendPeerAsync(host, allowed, [first, second]), first, second);
+    // Two separate traceparent fields, which HttpClient would fold into one line.
+    var rawId = Interlocked.Increment(ref peerRequestIds);
+    var status = await PeerRawHttp11Async(host.Uri, peerPki, peerPki.Allowed, rawId, [first, second]);
+    Assert(status == 200, "Raw duplicate request status: " + status);
+    host.Observations.TryGetValue(rawId, out var rawSeen);
+    AssertLocal(host, new PeerResult(rawId, HttpStatusCode.OK, HttpVersion.Version11, rawSeen, false), first, second);
+});
+
+await Check("trusted-peer-step-refuses-invalid-chain-at-handshake-without-dispatch", async () =>
+{
+    await using var host = await StartPeerHostAsync();
+    using var rogue = PeerClient(peerPki, peerPki.Rogue, HttpVersion.Version11);
+    try
+    {
+        await SendPeerAsync(host, rogue, [PeerTraceParent("01")]);
+        throw new InvalidOperationException("A certificate outside the fixture CA completed a request.");
+    }
+    catch (HttpRequestException) { }
+    Assert(host.Completions.IsEmpty && host.Observations.IsEmpty, "A refused handshake reached dispatch.");
+});
+
+await Check("trusted-peer-step-isolates-concurrent-http2-streams-and-connections", async () =>
+{
+    using var hosting = ListenHosting(ActivitySamplingResult.AllDataAndRecorded);
+    await using var host = await StartPeerHostAsync(async (_, token) => await Task.Delay(150, token));
+    using var allowed = PeerClient(peerPki, peerPki.Allowed, HttpVersion.Version20);
+    using var other = PeerClient(peerPki, peerPki.NotAllowed, HttpVersion.Version20);
+    var sends = new List<(string Value, bool Trusted, Task<PeerResult> Result)>();
+    for (var i = 0; i < 8; i++)
+    {
+        var trusted = PeerTraceParent("01");
+        var untrusted = PeerTraceParent("01");
+        sends.Add((trusted, true, SendPeerAsync(host, allowed, [trusted])));
+        sends.Add((untrusted, false, SendPeerAsync(host, other, [untrusted])));
+    }
+    await Task.WhenAll(sends.Select(send => send.Result));
+    foreach (var (value, trusted, task) in sends)
+    {
+        var result = await task;
+        Assert(result.Version == HttpVersion.Version20, "Not HTTP/2: " + result.Version);
+        if (trusted) AssertContinued(host, result, value, recorded: true); else AssertLocal(host, result, value);
+    }
+    var trustedConnections = sends.Where(s => s.Trusted).Select(s => host.Connections[s.Result.Result.Id.ToString()]).Distinct().ToArray();
+    Assert(trustedConnections.Length == 1, "Allowlisted streams did not share one connection.");
+    Assert(host.PeakInFlightByConnection[trustedConnections[0]] > 1,
+        "Allowlisted streams did not overlap on their connection: " + host.PeakInFlightByConnection[trustedConnections[0]]);
+});
+
+await Check("trusted-peer-allowlist-removal-applies-to-next-request-on-same-connection", async () =>
+{
+    using var hosting = ListenHosting(ActivitySamplingResult.AllDataAndRecorded);
+    await using var host = await StartPeerHostAsync();
+    foreach (var version in new[] { HttpVersion.Version11, HttpVersion.Version20 })
+    {
+        using var allowed = PeerClient(peerPki, peerPki.Allowed, version);
+        var before = PeerTraceParent("01");
+        var beforeResult = await SendPeerAsync(host, allowed, [before]);
+        AssertContinued(host, beforeResult, before, recorded: true);
+        peerAllowlist.TryRemove(PeerPki.Thumb(peerPki.Allowed), out _);
+        try
+        {
+            var after = PeerTraceParent("01");
+            var afterResult = await SendPeerAsync(host, allowed, [after]);
+            AssertLocal(host, afterResult, after);
+            Assert(host.Connections[beforeResult.Id.ToString()] == host.Connections[afterResult.Id.ToString()],
+                "Removal was not checked on the same connection.");
+        }
+        finally { peerAllowlist[PeerPki.Thumb(peerPki.Allowed)] = 0; }
+    }
+});
+
+await Check("trusted-peer-step-stops-its-activity-once-on-fault-and-client-abort", async () =>
+{
+    using var hosting = ListenHosting(ActivitySamplingResult.AllDataAndRecorded);
+    var started = new ConcurrentDictionary<ActivitySpanId, byte>();
+    var stops = new ConcurrentDictionary<ActivitySpanId, int>();
+    using var counter = new ActivityListener
+    {
+        ShouldListenTo = source => source.Name == peerSourceName,
+        Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.PropagationData,
+        ActivityStarted = activity => started[activity.SpanId] = 0,
+        ActivityStopped = activity => stops.AddOrUpdate(activity.SpanId, 1, (_, count) => count + 1),
+    };
+    ActivitySource.AddActivityListener(counter);
+    var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    await using var host = await StartPeerHostAsync(async (input, token) =>
+    {
+        if (input.Id == 9001) throw new InvalidOperationException("private fixture fault");
+        if (input.Id == 9002) { entered.TrySetResult(); await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+    });
+    using var client = PeerClient(peerPki, peerPki.Allowed, HttpVersion.Version11);
+    var ok = await SendPeerAsync(host, client, [PeerTraceParent("01")]);
+    Assert(ok.Status == HttpStatusCode.OK, "Success status: " + ok.Status);
+    using var fault = PeerRequest(host.Uri, 9001, PeerTraceParent("01"));
+    using (var faultResponse = await client.SendAsync(fault))
+        Assert(faultResponse.StatusCode == HttpStatusCode.InternalServerError, "Fault status: " + faultResponse.StatusCode);
+    using var aborting = PeerClient(peerPki, peerPki.Allowed, HttpVersion.Version11);
+    using var abort = PeerRequest(host.Uri, 9002, PeerTraceParent("01"));
+    using var cancel = new CancellationTokenSource();
+    var pending = aborting.SendAsync(abort, cancel.Token);
+    await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    cancel.Cancel();
+    try { using var _ = await pending; throw new InvalidOperationException("The aborted request completed."); }
+    catch (OperationCanceledException) { }
+    var deadline = DateTime.UtcNow.AddSeconds(10);
+    string[] lifecycleIds = [ok.Id.ToString(), "9001", "9002"];
+    while ((started.Count != 3 || stops.Count != 3 || !lifecycleIds.All(host.CurrentAfterStep.ContainsKey)) && DateTime.UtcNow < deadline)
+        await Task.Delay(20);
+    Assert(started.Count == 3, "Started step activities: " + started.Count);
+    Assert(started.Keys.All(span => stops.TryGetValue(span, out var count) && count == 1), "Each step activity must give one stop notification.");
+    Assert(lifecycleIds.All(id => host.CurrentAfterStep.TryGetValue(id, out var isHosting) && isHosting),
+        "Middleware outside the step must see hosting's activity as current afterwards.");
+});
+
+await Check("trusted-peer-predicate-fault-keeps-local-root-and-status", async () =>
+{
+    using var hosting = ListenHosting(ActivitySamplingResult.AllDataAndRecorded);
+    var calls = 0;
+    await using var host = await StartPeerHostAsync(isAllowlistedPeer: _ =>
+    {
+        Interlocked.Increment(ref calls);
+        throw new InvalidOperationException("private predicate fault");
+    });
+    using var allowed = PeerClient(peerPki, peerPki.Allowed, HttpVersion.Version11);
+    // Without a valid value the predicate is not consulted at all.
+    AssertLocal(host, await SendPeerAsync(host, allowed, null));
+    Assert(Volatile.Read(ref calls) == 0, "The predicate ran for a request without a valid traceparent.");
+    var value = PeerTraceParent("01");
+    AssertLocal(host, await SendPeerAsync(host, allowed, [value]), value);
+    Assert(Volatile.Read(ref calls) == 1, "The predicate did not run for a valid traceparent.");
+});
+
+await Check("trusted-peer-step-validates-arguments-and-passes-through-after-dispose", async () =>
+{
+    try { _ = new TrustedPeerTraceContinuation(" ", _ => true); throw new InvalidOperationException("Accepted a blank source name."); }
+    catch (ArgumentException) { }
+    try { _ = new TrustedPeerTraceContinuation("Cehpalon.Tests.TrustedPeer.Arguments", null!); throw new InvalidOperationException("Accepted a null allowlist."); }
+    catch (ArgumentNullException) { }
+    var continuation = new TrustedPeerTraceContinuation("Cehpalon.Tests.TrustedPeer.Disposed", _ => true);
+    try { _ = ((IApplicationBuilder)null!).UseTrustedPeerTraceContinuation(continuation); throw new InvalidOperationException("Accepted a null builder."); }
+    catch (ArgumentNullException) { }
+    var context = new DefaultHttpContext();
+    context.Connection.ClientCertificate = peerPki.Allowed;
+    context.Request.Headers.TraceParent = PeerTraceParent("01");
+    Activity? seen = null;
+    await continuation.InvokeAsync(context, _ => { seen = Activity.Current; return Task.CompletedTask; });
+    Assert(seen?.OperationName == TrustedPeerTraceContinuation.ActivityName, "The step did not start its activity.");
+    continuation.Dispose();
+    seen = null;
+    await continuation.InvokeAsync(context, _ => { seen = Activity.Current; return Task.CompletedTask; });
+    Assert(seen is null, "A disposed step must pass through unchanged.");
+});
+
 var report = new { suite = "Http.ContractTests", total = checks.Count, passed = checks.Count - failures, failed = failures, checks };
 var reportJson = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
 Console.WriteLine(reportJson);
@@ -1185,5 +1576,114 @@ sealed class IngressHandler(Action observe) : IOperationHandler<Input, Output>
     {
         observe();
         return ValueTask.FromResult(OperationResult<Output>.Success(new Output("traced")));
+    }
+}
+
+public sealed record PeerObservation(string TraceId, ActivitySpanId SpanId, ActivitySpanId ParentSpanId, bool HasRemoteParent,
+    bool Recorded, string Source, string OperationName, string? TraceState, int BaggageCount);
+public sealed record PeerResult(int Id, HttpStatusCode Status, Version Version, PeerObservation? Observation, bool Echoed);
+
+sealed class PeerHost : IAsyncDisposable
+{
+    public WebApplication App { get; set; } = null!;
+    public Uri Uri { get; set; } = null!;
+    public TrustedPeerTraceContinuation Continuation { get; set; } = null!;
+    public ConcurrentQueue<OperationDispatchCompletion> Completions { get; } = new();
+    public ConcurrentDictionary<int, PeerObservation> Observations { get; } = new();
+    public ConcurrentDictionary<string, string> Connections { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, bool> CurrentAfterStep { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, bool> HostingActivityPresent { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, int> InFlightByConnection { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, int> PeakInFlightByConnection { get; } = new(StringComparer.Ordinal);
+
+    public async ValueTask DisposeAsync()
+    {
+        await App.StopAsync();
+        await App.DisposeAsync();
+        Continuation.Dispose();
+    }
+}
+
+sealed class PeerHandler(PeerHost host, Func<Input, CancellationToken, ValueTask>? during) : IOperationHandler<Input, Output>
+{
+    public async ValueTask<OperationResult<Output>> HandleAsync(Input request, OperationContext context, CancellationToken cancellationToken)
+    {
+        if (Activity.Current is { } activity)
+            host.Observations[request.Id] = new(activity.TraceId.ToHexString(), activity.SpanId, activity.ParentSpanId,
+                activity.HasRemoteParent, activity.Recorded, activity.Source.Name, activity.OperationName,
+                activity.TraceStateString, activity.Baggage.Count());
+        var connection = host.Connections.GetValueOrDefault(request.Id.ToString()) ?? "";
+        var inFlight = host.InFlightByConnection.AddOrUpdate(connection, 1, (_, count) => count + 1);
+        host.PeakInFlightByConnection.AddOrUpdate(connection, inFlight, (_, peak) => Math.Max(peak, inFlight));
+        try { if (during is not null) await during(request, cancellationToken); }
+        finally { host.InFlightByConnection.AddOrUpdate(connection, 0, (_, count) => count - 1); }
+        return OperationResult<Output>.Success(new Output("peer"));
+    }
+}
+
+/// <summary>Fixture PKI: a throwaway CA, a server leaf, two client leaves and a self-signed rogue client.</summary>
+sealed record PeerPki(X509Certificate2 Ca, X509Certificate2 Server, X509Certificate2 Allowed, X509Certificate2 NotAllowed, X509Certificate2 Rogue)
+{
+    public static string Thumb(X509Certificate2 certificate) => certificate.GetCertHashString(HashAlgorithmName.SHA256);
+
+    public bool Validate(X509Certificate2 certificate)
+    {
+        using var chain = new X509Chain();
+        chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+        chain.ChainPolicy.CustomTrustStore.Add(Ca);
+        // The fixture CA publishes no revocation data; a real host states its own revocation policy.
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.2"));
+        return chain.Build(certificate);
+    }
+
+    public static PeerPki Create()
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var caKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var caRequest = new CertificateRequest("CN=Cehpalon trusted-peer fixture CA", caKey, HashAlgorithmName.SHA256);
+        caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+        var ca = Reload(caRequest.CreateSelfSigned(now.AddHours(-1), now.AddDays(1)));
+        return new PeerPki(ca, Issue(ca, "localhost", server: true), Issue(ca, "allowlisted-peer", server: false),
+            Issue(ca, "other-peer", server: false), SelfSigned("rogue-peer"));
+    }
+
+    private static X509Certificate2 Issue(X509Certificate2 ca, string commonName, bool server)
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var issued = Leaf(commonName, key, server).Create(ca, now.AddMinutes(-30), now.AddHours(12), RandomNumberGenerator.GetBytes(12));
+        return Reload(issued.CopyWithPrivateKey(key));
+    }
+
+    private static X509Certificate2 SelfSigned(string commonName)
+    {
+        var now = DateTimeOffset.UtcNow;
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        return Reload(Leaf(commonName, key, server: false).CreateSelfSigned(now.AddMinutes(-30), now.AddHours(12)));
+    }
+
+    private static CertificateRequest Leaf(string commonName, ECDsa key, bool server)
+    {
+        var request = new CertificateRequest("CN=" + commonName, key, HashAlgorithmName.SHA256);
+        request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, false));
+        request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, true));
+        request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(
+            [new Oid(server ? "1.3.6.1.5.5.7.3.1" : "1.3.6.1.5.5.7.3.2")], false));
+        if (server)
+        {
+            var names = new SubjectAlternativeNameBuilder();
+            names.AddDnsName("localhost");
+            names.AddIpAddress(IPAddress.Loopback);
+            request.CertificateExtensions.Add(names.Build());
+        }
+        return request;
+    }
+
+    // Windows SChannel cannot use ephemeral keys; a PKCS#12 round trip gives the key a provider.
+    private static X509Certificate2 Reload(X509Certificate2 certificate)
+    {
+        using (certificate) return X509CertificateLoader.LoadPkcs12(certificate.Export(X509ContentType.Pkcs12), null);
     }
 }
