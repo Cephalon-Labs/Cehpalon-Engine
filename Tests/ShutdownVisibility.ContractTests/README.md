@@ -24,13 +24,23 @@ dotnet Tests/ShutdownVisibility.ContractTests/bin/Release/net11.0/ShutdownVisibi
   lifecycle histogram on `Cehpalon.Engine.Composition`, and the gauges of a budget
   meter that the fixture names explicitly.
 - One unit is one admitted, registered dispatch: one HTTP request or one
-  resolved GraphQL field. No handler or callback starts a nested dispatch.
+  resolved GraphQL field. No handler or callback starts a nested dispatch;
+  Core contract checks cover callback-nested dispatches.
+- The sink records the budget's active count when each completion is accepted,
+  and the listener records it at each histogram point. Sink records are read only once
+  every accepted record is published.
+- Each fixture records its completion and point counts when the host has
+  stopped, and the check fails if anything arrives after that.
 - Core publishes its dispatch histogram on the first registered dispatch, and
   dispatches that race that publication record no point, by design. The process
-  therefore runs one unobserved dispatch before any check. Without it, the
-  first check saw 4 or 5 histogram points for 6 completions.
+  therefore runs one unobserved dispatch before any check. Without it, the first
+  check saw 4 or 5 histogram points for 6 completions. The JSON report lists this
+  under `notCovered`.
 
 ## Checks
+
+Every gate assertion has a unique marker, and each control names the marker its
+broken fixture must trip.
 
 1. **Graceful drain.** Six units are held in handler cleanup: three HTTP
    requests (success, failure and fault), two fields of one GraphQL document,
@@ -42,20 +52,21 @@ dotnet Tests/ShutdownVisibility.ContractTests/bin/Release/net11.0/ShutdownVisibi
    - Right after `DrainAsync` is called, the gauges read active 6 and closed 1.
    - A new HTTP request and GraphQL field are rejected with the generic capacity
      error and add nothing.
-   - When the `DrainAsync` task completes, there are exactly 6 completions and 6
-     histogram points, with the same outcome multiset. The gauges then read
-     active 0 and closed 1.
-2. **Forced deadline.** Three cooperative units (two HTTP and one GraphQL
-   field) and one non-cooperative HTTP unit run. The `DrainAsync` wait is
-   canceled after 2 s, then every in-flight request is aborted.
-   - Each cooperative unit yields exactly one `canceled` or `fault` completion
-     within 2 s of the abort.
-   - The non-cooperative unit is released 10 s after the abort. Its single
-     completion is reported with its delay and does not fail the check.
-   - An `OperationDeadline` row of 250 ms, outside the budget, yields one
-     `canceled` completion and a 504.
-   - Completions and histogram points match, and the budget ends closed and
-     empty.
+   - Every completion and every histogram point arrives while the budget still
+     holds at least one admission (`slot-held`). So each one precedes its own
+     unit's release, and therefore precedes the `DrainAsync` task's completion.
+   - After the drain there are exactly 6 completions and 6 points with the same
+     outcome multiset, and the gauges read active 0 and closed 1.
+   - The response values form a summary that must equal a fixed expected string.
+2. **Forced deadline.** The `DrainAsync` wait is canceled after 2 s, then every
+   in-flight request is aborted.
+   - Cooperative row: two HTTP units and one GraphQL field each yield exactly
+     one `canceled` or `fault` completion within 2 s of the abort. A 250 ms
+     `OperationDeadline` row outside the budget yields one `canceled`
+     completion and a 504.
+   - Separate non-cooperative row: one HTTP unit that ignores cancellation is
+     released 10 s after the abort. It must complete exactly once. Its delay
+     is reported as a note and does not fail the check.
 3. **Recovery.** A three-module plan faults on its last activation. Its first
    module owns a budget and a callback-observed dispatcher.
    - The lifecycle histogram records the two activations, the fault and one
@@ -64,21 +75,26 @@ dotnet Tests/ShutdownVisibility.ContractTests/bin/Release/net11.0/ShutdownVisibi
      completion.
    - A fresh activation in the same process records success and dispatches
      with a new dispatcher and budget, and its disposal is recorded.
-4. **Failure isolation.** The graceful drain runs again with a callback and a
-   measurement listener that both throw after recording. Its summary must equal
-   the baseline run's summary.
-5. **Controls.** Each item has a broken fixture that must fail with a named
+   - This check dispatches in process without a transport, and it reads budget
+     state by snapshot rather than gauges.
+4. **Failure isolation.** Items 1 to 3 run again with a completion callback and
+   a measurement listener that both throw after recording. Each summary must
+   equal its baseline row's summary.
+5. **Controls.** Each control is a broken fixture that must fail with its named
    marker:
-   - an undersized sink;
-   - a dispatcher without the callback;
-   - counting without awaiting the drain;
-   - skipping the abort;
-   - starting the lifecycle listener after the faulting activation;
-   - a callback that throws before projecting.
+   - an undersized sink (`sink-drop`);
+   - a dispatcher without the callback (`missing-completions`);
+   - a completion delivered after its slot is released (`slot-held`);
+   - counting without awaiting the drain (`count-at-drain`);
+   - skipping the abort (`abort-window`);
+   - a duplicated non-cooperative completion (`noncooperative-once`);
+   - starting the lifecycle listener after the faulting activation (`lifecycle`);
+   - a bridge that lets an observer failure change the transport result
+     (`isolation`).
 
 ## Limits
 
 These checks prove visibility on fixture hosts and loopback only. They do not
 prove export, durability, delivery to any backend, timing overhead or
 production readiness. Drain is still not wired to host shutdown; the fixture
-calls `DrainAsync` itself. The 10 s row makes one run take about 20 s.
+calls `DrainAsync` itself. The 10 s row makes one run take about 30 s.

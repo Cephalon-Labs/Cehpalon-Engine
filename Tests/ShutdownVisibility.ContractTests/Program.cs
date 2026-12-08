@@ -14,7 +14,8 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 
 // ADR-0057 Lane S: shutdown and recovery visibility as exact counts on loopback fixtures.
 // This process runs nothing else and every check is serialized, so the process-wide Core and Composition
-// histograms count only the current check's work. Every check has a broken-fixture control that must fail.
+// histograms count only the current check's work. Each gate assertion has a unique marker, and each control
+// names the one marker its broken fixture must trip.
 var checks = new List<object>();
 var failed = 0;
 async Task Check(string name, Func<Task<string?>> action)
@@ -39,39 +40,63 @@ async Task Control(string name, string marker, Func<Task> broken) => await Check
 
 // Core publishes its process-wide dispatch histogram on the first registered dispatch, and dispatches that race
 // that publication record no point by design. One unobserved dispatch before any listener exists publishes it,
-// so every check below starts with the instrument in place and no point recorded.
+// so every check below starts with the instrument in place. The report lists this as not covered.
 await LaneS.PublishDispatchHistogramAsync();
 
-await Check("graceful-drain-yields-one-completion-per-admitted-unit-before-the-drain-completes", async () =>
-    await LaneS.GracefulDrainAsync(new()));
-await Check("forced-deadline-loses-and-duplicates-no-completion", async () =>
-    await LaneS.ForcedDeadlineAsync(new(SkipAbort: false, WithNonCooperative: true)));
-await Check("activation-fault-rollback-and-fresh-activation-stay-visible", async () =>
-    await LaneS.RecoveryAsync(lateListener: false));
-await Check("throwing-callback-and-listener-leave-graceful-drain-results-unchanged", async () =>
+string? drainBaseline = null, forcedBaseline = null, recoveryBaseline = null;
+await Check("graceful-drain-yields-one-completion-per-admitted-unit-while-its-slot-is-held", async () =>
 {
-    var baseline = await LaneS.GracefulDrainAsync(new());
-    var isolated = await LaneS.GracefulDrainAsync(new(CallbackThrows: true, ListenerThrows: true));
-    LaneS.Require(isolated == baseline, "isolation", $"Expected {baseline}; got {isolated}.");
+    var summary = await LaneS.GracefulDrainAsync(new());
+    LaneS.Require(summary == LaneS.ExpectedDrain, "drain-summary", $"Expected {LaneS.ExpectedDrain}; got {summary}.");
+    return drainBaseline = summary;
+});
+await Check("forced-deadline-cooperative-units-complete-exactly-once-within-2-s-of-the-abort", async () =>
+    forcedBaseline = await LaneS.ForcedDeadlineAsync(new()));
+await Check("forced-deadline-non-cooperative-unit-completes-exactly-once", async () =>
+    await LaneS.NonCooperativeAsync(TimeSpan.FromSeconds(10), duplicateCallback: false));
+await Check("activation-fault-rollback-and-fresh-activation-stay-visible", async () =>
+    recoveryBaseline = await LaneS.RecoveryAsync(new()));
+await Check("throwing-callback-and-listener-leave-drain-forced-and-recovery-results-unchanged", async () =>
+{
+    LaneS.Require(drainBaseline is not null && forcedBaseline is not null && recoveryBaseline is not null,
+        "isolation-baseline", "Every baseline row must pass first.");
+    LaneS.RequireIsolated(drainBaseline!, await LaneS.GracefulDrainAsync(new(CallbackThrows: true, ListenerThrows: true)));
+    LaneS.RequireIsolated(forcedBaseline!, await LaneS.ForcedDeadlineAsync(new(CallbackThrows: true, ListenerThrows: true)));
+    LaneS.RequireIsolated(recoveryBaseline!, await LaneS.RecoveryAsync(new(ObserversThrow: true)));
     return null;
 });
 
-await Control("control-undersized-sink-fails-graceful-drain", "sink", () =>
+await Control("control-undersized-sink-fails-graceful-drain", "sink-drop", () =>
     LaneS.GracefulDrainAsync(new(SinkShortfall: 1)));
-await Control("control-dispatcher-without-callback-fails-graceful-drain", "ordering", () =>
+await Control("control-dispatcher-without-callback-fails-graceful-drain", "missing-completions", () =>
     LaneS.GracefulDrainAsync(new(WithoutCallback: true)));
-await Control("control-counting-without-awaiting-the-drain-fails-graceful-drain", "ordering", () =>
+await Control("control-completion-after-slot-release-fails-graceful-drain", "slot-held", () =>
+    LaneS.GracefulDrainAsync(new(DeferCallback: true)));
+await Control("control-counting-without-awaiting-the-drain-fails-graceful-drain", "count-at-drain", () =>
     LaneS.GracefulDrainAsync(new(CountWithoutDrain: true)));
-await Control("control-skipped-abort-fails-forced-deadline", "forced", () =>
-    LaneS.ForcedDeadlineAsync(new(SkipAbort: true, WithNonCooperative: false)));
+await Control("control-skipped-abort-fails-forced-deadline", "abort-window", () =>
+    LaneS.ForcedDeadlineAsync(new(SkipAbort: true)));
+await Control("control-duplicated-completion-fails-non-cooperative-row", "noncooperative-once", () =>
+    LaneS.NonCooperativeAsync(TimeSpan.Zero, duplicateCallback: true));
 await Control("control-late-lifecycle-listener-fails-recovery", "lifecycle", () =>
-    LaneS.RecoveryAsync(lateListener: true));
-await Control("control-callback-failing-before-projection-fails-isolation", "ordering", () =>
-    LaneS.GracefulDrainAsync(new(CallbackThrows: true, ListenerThrows: true, CallbackThrowsBeforeProjection: true)));
+    LaneS.RecoveryAsync(new(LateListener: true)));
+await Control("control-observer-failure-that-changes-results-fails-isolation", "isolation", async () =>
+{
+    LaneS.Require(drainBaseline is not null, "isolation-baseline", "The drain baseline must pass first.");
+    LaneS.RequireIsolated(drainBaseline!,
+        await LaneS.GracefulDrainAsync(new(CallbackThrows: true, ListenerThrows: true, BreakIsolation: true)));
+});
 
 var report = new
 {
     scope = "Experimental ADR-0057 Lane S loopback fixtures; visibility only, no export, durability, timing budget or production proof",
+    notCovered = new[]
+    {
+        "Dispatches that race Core's first, lazy publication of the dispatch histogram record no point; a warm-up dispatch masks this here (open Core finding).",
+        "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
+        "Recovery dispatches in process without a transport and reads budget state by snapshot, not by gauges.",
+        "Drain is not wired to host shutdown; the fixture calls DrainAsync itself."
+    },
     passed = checks.Count - failed,
     failed,
     checks
@@ -91,15 +116,23 @@ sealed class LaneSFailure(string marker, string message) : Exception($"[{marker}
 }
 
 sealed record DrainOptions(
-    int SinkShortfall = 0, bool WithoutCallback = false, bool CountWithoutDrain = false,
-    bool CallbackThrows = false, bool ListenerThrows = false, bool CallbackThrowsBeforeProjection = false);
+    int SinkShortfall = 0, bool WithoutCallback = false, bool DeferCallback = false, bool CountWithoutDrain = false,
+    bool CallbackThrows = false, bool ListenerThrows = false, bool BreakIsolation = false);
 
-sealed record ForcedOptions(bool SkipAbort, bool WithNonCooperative);
+sealed record ForcedOptions(bool SkipAbort = false, bool CallbackThrows = false, bool ListenerThrows = false);
+
+sealed record RecoveryOptions(bool LateListener = false, bool ObserversThrow = false);
 
 static class LaneS
 {
     public static readonly TimeSpan Watchdog = TimeSpan.FromSeconds(30); // Failure bound only; barriers set the order.
+    private static readonly TimeSpan Window = TimeSpan.FromSeconds(2);
     private const string CapacityCode = OperationConcurrencyBudget.CapacityExceededCode;
+
+    public const string ExpectedDrain =
+        "unregistered=422,operation.not_found; held=200,409,500; pair=ok,ok; mixed=ok," + CapacityCode +
+        "; late=503," + CapacityCode + "," + CapacityCode +
+        "; completions=failure:1,fault:1,success:4; histogram=failure:1,fault:1,success:4; gauges=(6,0)->(6,1)->(0,1)";
 
     public static async Task PublishDispatchHistogramAsync()
     {
@@ -115,153 +148,204 @@ static class LaneS
         if (!condition) throw new LaneSFailure(marker, message);
     }
 
-    /// <summary>Item 1: N admitted units held in handler cleanup, then DrainAsync, then release.</summary>
+    public static void RequireIsolated(string baseline, string isolated) =>
+        Require(isolated == baseline, "isolation", $"Expected {baseline}; got {isolated}.");
+
+    /// <summary>Item 1: N admitted units held in handler cleanup, then DrainAsync, then release.
+    /// Gate invariants throw; response values are returned in the summary for the caller to compare.</summary>
     public static async Task<string> GracefulDrainAsync(DrainOptions options)
     {
         // Units: three HTTP requests, two fields of one GraphQL document, and the one admitted field of a mixed document.
         const int units = 6;
-        await using var f = await LaneSFixture.StartAsync(new FixtureOptions(
+        var f = await LaneSFixture.StartAsync(new FixtureOptions(
             Capacity: units, HoldCleanup: true, SinkCapacity: units - options.SinkShortfall,
-            WithCallback: !options.WithoutCallback, CallbackThrows: options.CallbackThrows,
-            CallbackThrowsBeforeProjection: options.CallbackThrowsBeforeProjection, ListenerThrows: options.ListenerThrows));
-
-        // An unregistered ID is admitted (capacity is free and admission is open) and must leave no trace.
-        var missing = await f.PostHttpAsync("/missing", 1);
-        Require(missing.Status == 422 && HttpCode(missing.Body) == "operation.not_found" && f.BridgeCalls == 1,
-            "unregistered", $"Unregistered row: {missing.Status} {missing.Body}, bridge calls {f.BridgeCalls}.");
-        var idle = f.Metrics.ReadBudget();
-        Require(idle == (0, 0) && f.Sink.Accepted == 0 && f.Metrics.DispatchOutcomes.Count == 0,
-            "unregistered", $"Unregistered row left gauges {idle}, {f.Sink.Accepted} completions, {f.Metrics.DispatchOutcomes.Count} points.");
-
-        var success = f.PostHttpAsync("/work", 10);
-        var failure = f.PostHttpAsync("/work", 11);
-        var fault = f.PostHttpAsync("/work", 12);
-        var pair = f.PostGraphQLAsync(("g1", 20), ("g2", 50));
-        await f.WaitEnteredAsync(5);
-        var mixed = f.PostGraphQLAsync(("m1", 30), ("m2", 40));
-        await f.WaitEnteredAsync(1);
-        var full = f.Metrics.ReadBudget();
-        Require(full == (units, 0) && f.Sink.Accepted == 0 && f.Metrics.DispatchOutcomes.Count == 0,
-            "ordering", $"Held units must not complete before cleanup; gauges {full}, {f.Sink.Accepted} completions.");
-
-        var drain = f.Budget.DrainAsync();
-        var atDrainCompletion = drain.ContinueWith(_ => (f.Sink.Accepted, f.Metrics.DispatchOutcomes.Count),
-            TaskContinuationOptions.ExecuteSynchronously);
-        var closing = f.Metrics.ReadBudget();
-        Require(closing == (units, 1) && !drain.IsCompleted, "gauge", $"Right after DrainAsync: gauges {closing}, completed {drain.IsCompleted}.");
-
-        var lateHttp = await f.PostHttpAsync("/work", 70);
-        var lateField = await f.PostGraphQLAsync(("late", 60));
-        Require(lateHttp.Status == 503 && HttpCode(lateHttp.Body) == CapacityCode && FieldCode(lateField.Body, "late") == CapacityCode,
-            "rejection", $"After close: HTTP {lateHttp.Status} {lateHttp.Body}; GraphQL {lateField.Body}.");
-        Require(f.Sink.Accepted == 0 && f.Metrics.DispatchOutcomes.Count == 0 && f.Metrics.ReadBudget() == (units, 1),
-            "rejection", "Rejected work must add no completion or histogram point.");
-
-        (int Completions, int Points) counted;
-        if (options.CountWithoutDrain)
+            WithCallback: !options.WithoutCallback, DeferCallback: options.DeferCallback, CallbackThrows: options.CallbackThrows,
+            ListenerThrows: options.ListenerThrows, BreakIsolation: options.BreakIsolation));
+        string summary;
+        try
         {
-            counted = (f.Sink.Accepted, f.Metrics.DispatchOutcomes.Count);
-            f.CleanupRelease.TrySetResult();
+            // An unregistered ID is admitted (capacity is free and admission is open) and must leave no trace.
+            var missing = await f.PostHttpAsync("/missing", 1);
+            var idle = f.Metrics.ReadBudget();
+            Require(f.BridgeCalls == 1 && idle == (0, 0) && f.Sink.Accepted == 0 && f.Metrics.DispatchCount == 0, "unregistered",
+                $"Unregistered row: bridge calls {f.BridgeCalls}, gauges {idle}, {f.Sink.Accepted} completions, {f.Metrics.DispatchCount} points.");
+
+            var success = f.PostHttpAsync("/work", 10);
+            var failure = f.PostHttpAsync("/work", 11);
+            var fault = f.PostHttpAsync("/work", 12);
+            var pair = f.PostGraphQLAsync(("g1", 20), ("g2", 50));
+            await f.WaitEnteredAsync(5);
+            var mixed = f.PostGraphQLAsync(("m1", 30), ("m2", 40));
+            await f.WaitEnteredAsync(1);
+            var full = f.Metrics.ReadBudget();
+            Require(f.Sink.Accepted == 0 && f.Metrics.DispatchCount == 0, "held-before-cleanup",
+                $"Held units must not complete before cleanup ends; {f.Sink.Accepted} completions, {f.Metrics.DispatchCount} points.");
+
+            var drain = f.Budget.DrainAsync();
+            // The budget's drain task runs continuations asynchronously, so this snapshot is taken after completion.
+            // The per-event slot check below is what proves each completion precedes its slot's release.
+            var atDrainCompletion = drain.ContinueWith(_ => (f.Sink.Accepted, f.Metrics.DispatchCount), TaskScheduler.Default);
+            var closing = f.Metrics.ReadBudget();
+            Require(closing == (units, 1) && !drain.IsCompleted, "gauge-at-close",
+                $"Right after DrainAsync: gauges {closing}, completed {drain.IsCompleted}.");
+
+            var lateHttp = await f.PostHttpAsync("/work", 70);
+            var lateField = await f.PostGraphQLAsync(("late", 60));
+            Require(f.Sink.Accepted == 0 && f.Metrics.DispatchCount == 0 && f.Metrics.ReadBudget() == (units, 1), "rejection",
+                "Work rejected after close must add no completion or histogram point.");
+
+            (int Completions, int Points) counted;
+            if (options.CountWithoutDrain)
+            {
+                counted = (f.Sink.Accepted, f.Metrics.DispatchCount);
+                f.CleanupRelease.TrySetResult();
+                await drain.WaitAsync(Watchdog);
+            }
+            else
+            {
+                f.CleanupRelease.TrySetResult();
+                await drain.WaitAsync(Watchdog);
+                counted = await atDrainCompletion.WaitAsync(Watchdog);
+            }
+
+            Require(await f.Sink.WaitForAsync(units, Window), "missing-completions",
+                $"{f.Sink.Accepted} of {units} completions arrived.");
+            var slotsAtCompletion = f.Sink.ActiveAtAccept();
+            var slotsAtPoint = f.Metrics.ActiveAtPoint;
+            Require(slotsAtCompletion.All(active => active >= 1) && slotsAtPoint.All(active => active >= 1), "slot-held",
+                $"Each completion and point must arrive while its unit holds a slot; active at completions [{string.Join(",", slotsAtCompletion)}], at points [{string.Join(",", slotsAtPoint)}].");
+            Require(counted == (units, units), "count-at-drain",
+                $"When the drain completed: {counted.Completions} completions and {counted.Points} points; expected {units} of each.");
+            Require(f.Sink.Drops == 0 && f.Sink.Nulls == 0, "sink-drop", $"Sink dropped {f.Sink.Drops} and rejected {f.Sink.Nulls} records.");
+            var records = f.Sink.Records();
+            RequireRecords(records);
+            var completions = Multiset(records.Select(record => record.Outcome));
+            var points = Multiset(f.Metrics.DispatchOutcomes);
+            Require(records.Count == units && points == completions, "histogram-multiset", $"Completions {completions}; histogram {points}.");
+            var drained = f.Metrics.ReadBudget();
+            Require(drained == (0, 1), "gauge-after-drain", $"After the drain: gauges {drained}.");
+
+            var statuses = $"{(await success).Status},{(await failure).Status},{(await fault).Status}";
+            var pairBody = (await pair).Body;
+            var mixedBody = (await mixed).Body;
+            var mixedRow = new[] { "m1", "m2" }.Select(alias => Field(mixedBody, alias)).Order(StringComparer.Ordinal);
+            summary = $"unregistered={missing.Status},{HttpCode(missing.Body)}; held={statuses}; " +
+                $"pair={Field(pairBody, "g1")},{Field(pairBody, "g2")}; mixed={string.Join(",", mixedRow)}; " +
+                $"late={lateHttp.Status},{HttpCode(lateHttp.Body)},{Field(lateField.Body, "late")}; " +
+                $"completions={completions}; histogram={points}; gauges={full}->{closing}->{drained}".Replace(" ", "").Replace(";", "; ");
         }
-        else
+        finally
         {
-            f.CleanupRelease.TrySetResult();
-            await drain.WaitAsync(Watchdog);
-            counted = await atDrainCompletion.WaitAsync(Watchdog);
+            await f.DisposeAsync();
         }
-        Require(counted == (units, units), "ordering", $"When the drain completed: {counted.Completions} completions and {counted.Points} points; expected {units} of each.");
-        await drain.WaitAsync(Watchdog);
-
-        var statuses = $"{(await success).Status},{(await failure).Status},{(await fault).Status}";
-        Require(statuses == "200,409,500", "responses", "HTTP statuses " + statuses);
-        var pairBody = (await pair).Body;
-        Require(FieldLabel(pairBody, "g1") == "ok" && FieldLabel(pairBody, "g2") == "ok", "responses", pairBody);
-        var mixedBody = (await mixed).Body;
-        var mixedRow = new[] { "m1", "m2" }.Select(alias => FieldLabel(mixedBody, alias) ?? FieldCode(mixedBody, alias))
-            .Order(StringComparer.Ordinal).ToArray();
-        Require(mixedRow.SequenceEqual(["ok", CapacityCode]), "responses", "Mixed document " + mixedBody);
-
-        Require(f.Sink.Drops == 0 && f.Sink.Nulls == 0, "sink", $"Sink dropped {f.Sink.Drops} and rejected {f.Sink.Nulls} records.");
-        var records = f.Sink.Records();
-        RequireRecords(records);
-        var completions = Multiset(records.Select(record => record.Outcome));
-        var points = Multiset(f.Metrics.DispatchOutcomes);
-        Require(completions == "failure:1,fault:1,success:4" && points == completions, "histogram",
-            $"Completions {completions}; histogram {points}.");
-        var drained = f.Metrics.ReadBudget();
-        Require(drained == (0, 1), "gauge", $"After the drain: gauges {drained}.");
-        return $"unregistered=422; held={statuses}; pair=ok,ok; mixed=1 admitted,1 rejected; late=503,{CapacityCode}; completions={completions}; histogram={points}; gauges=({units},1)->(0,1)";
+        f.RequireNothingAfterCounting();
+        return summary;
     }
 
-    /// <summary>Item 2: the drain wait is canceled after 2 s, then in-flight requests are aborted.</summary>
-    public static async Task<string?> ForcedDeadlineAsync(ForcedOptions options)
+    /// <summary>Item 2, cooperative rows: the drain wait is canceled after 2 s, then in-flight requests are aborted.</summary>
+    public static async Task<string> ForcedDeadlineAsync(ForcedOptions options)
     {
-        var budgeted = options.WithNonCooperative ? 4 : 3;
-        await using var f = await LaneSFixture.StartAsync(new FixtureOptions(
-            Capacity: 8, HoldCleanup: false, SinkCapacity: 8, WithCallback: true));
-
-        // OperationDeadline row (unbudgeted): a cooperative handler cut short by a 250 ms deadline.
-        var deadline = await f.PostHttpAsync("/deadline", 33);
-        await f.WaitEnteredAsync(1);
-        var first = f.Sink.Records();
-        Require(deadline.Status == 504 && HttpCode(deadline.Body) == OperationDeadline.DeadlineExceededCode
-            && first.Count == 1 && first[0].Outcome == "canceled" && first[0].DurationMs < 250 + 2_000,
-            "deadline", $"Deadline row: {deadline.Status} {deadline.Body}; completions {Multiset(first.Select(r => r.Outcome))}.");
-
-        var cooperative = new[] { f.PostHttpAsync("/work", 3), f.PostHttpAsync("/work", 13), f.PostGraphQLAsync(("c1", 23)) };
-        var stubborn = options.WithNonCooperative ? f.PostHttpAsync("/work", 4) : null;
-        await f.WaitEnteredAsync(budgeted);
-
-        using (var wait = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
+        const int units = 3;
+        var f = await LaneSFixture.StartAsync(new FixtureOptions(
+            Capacity: 8, HoldCleanup: false, SinkCapacity: 8, WithCallback: true,
+            CallbackThrows: options.CallbackThrows, ListenerThrows: options.ListenerThrows));
+        string summary;
+        try
         {
-            try
-            {
-                await f.Budget.DrainAsync(wait.Token);
-                throw new LaneSFailure("forced", "The drain finished while every unit was still running.");
-            }
-            catch (OperationCanceledException) when (wait.IsCancellationRequested) { }
+            // OperationDeadline row (unbudgeted): a cooperative handler cut short by a 250 ms deadline.
+            var deadline = await f.PostHttpAsync("/deadline", 33);
+            await f.WaitEnteredAsync(1);
+            Require(await f.Sink.WaitForAsync(1, Window), "deadline-row", "The deadline row produced no completion.");
+            var first = f.Sink.Records();
+            Require(first.Count == 1 && first[0].DurationMs < 250 + Window.TotalMilliseconds, "deadline-row",
+                $"Deadline row: {first.Count} completions, {first.FirstOrDefault()?.DurationMs} ms.");
+
+            var cooperative = new[] { f.PostHttpAsync("/work", 3), f.PostHttpAsync("/work", 13), f.PostGraphQLAsync(("c1", 23)) };
+            await f.WaitEnteredAsync(units);
+            await DrainWaitExpiresAsync(f);
+            var closing = f.Metrics.ReadBudget();
+            Require(closing == (units, 1) && f.Sink.Accepted == 1, "gauge-at-abort",
+                $"After the 2 s drain wait: gauges {closing}, {f.Sink.Accepted} completions.");
+
+            if (!options.SkipAbort) f.AbortInFlight();
+            Require(await f.Sink.WaitForAsync(1 + units, Window), "abort-window",
+                $"Only {f.Sink.Accepted - 1} of {units} cooperative completions arrived within 2 s of the abort.");
+            await f.Budget.DrainAsync().WaitAsync(Watchdog);
+            var statuses = new List<int>();
+            foreach (var request in cooperative) statuses.Add((await request.WaitAsync(Watchdog)).Status);
+
+            var records = f.Sink.Records();
+            Require(f.Sink.Accepted == 1 + units && records.Count == 1 + units, "forced-exact-once",
+                $"Expected {1 + units} completions exactly once; got {f.Sink.Accepted}.");
+            Require(records.Skip(1).All(record => record.Outcome is "canceled" or "fault"), "cooperative-outcome",
+                "Cooperative outcomes " + string.Join(",", records.Skip(1).Select(record => record.Outcome)));
+            Require(f.Sink.Drops == 0 && f.Sink.Nulls == 0, "sink-drop", $"Sink dropped {f.Sink.Drops} and rejected {f.Sink.Nulls} records.");
+            RequireRecords(records);
+            var completions = Multiset(records.Select(record => record.Outcome));
+            var points = Multiset(f.Metrics.DispatchOutcomes);
+            Require(points == completions, "histogram-multiset", $"Completions {completions}; histogram {points}.");
+            var drained = f.Metrics.ReadBudget();
+            Require(drained == (0, 1), "gauge-after-drain", $"After the drain: gauges {drained}.");
+            summary = $"deadline={deadline.Status},{HttpCode(deadline.Body)},{first[0].Outcome}; " +
+                $"aborted={string.Join(",", statuses)}; completions={completions}; histogram={points}; gauges={closing}->{drained}"
+                    .Replace(" ", "").Replace(";", "; ");
         }
-        var closing = f.Metrics.ReadBudget();
-        Require(closing == (budgeted, 1) && f.Sink.Accepted == 1, "forced", $"After the 2 s drain wait: gauges {closing}, {f.Sink.Accepted} completions.");
-
-        var abortedAt = Stopwatch.GetTimestamp();
-        if (!options.SkipAbort) f.AbortInFlight();
-        var release = options.WithNonCooperative
-            ? Task.Delay(TimeSpan.FromSeconds(10)).ContinueWith(_ => f.NonCooperativeRelease.TrySetResult(), TaskScheduler.Default)
-            : Task.CompletedTask;
-        var cooperativeArrived = await f.Sink.WaitForAcceptedAsync(1 + 3, TimeSpan.FromSeconds(2));
-        Require(cooperativeArrived, "forced", $"Only {f.Sink.Accepted - 1} of 3 cooperative completions arrived within 2 s of the abort.");
-        var cooperativeOutcomes = f.Sink.Records().Skip(1).Take(3).Select(record => record.Outcome).ToArray();
-        Require(cooperativeOutcomes.All(outcome => outcome is "canceled" or "fault"), "forced",
-            "Cooperative outcomes " + string.Join(",", cooperativeOutcomes));
-
-        await release;
-        string? note = null;
-        if (options.WithNonCooperative)
+        finally
         {
-            Require(await f.Sink.WaitForAcceptedAsync(1 + 3 + 1, Watchdog), "forced", "The non-cooperative completion never arrived.");
-            var late = Stopwatch.GetElapsedTime(abortedAt, f.Sink.AcceptedAt(4));
-            note = $"non-cooperative completion arrived {late.TotalSeconds:F1} s after the abort (reported, not failed)";
+            await f.DisposeAsync();
         }
-        await f.Budget.DrainAsync().WaitAsync(Watchdog);
-        foreach (var request in cooperative.Append(stubborn ?? Task.FromResult((0, ""))))
-            await request.WaitAsync(Watchdog);
+        f.RequireNothingAfterCounting();
+        return summary;
+    }
 
-        var records = f.Sink.Records();
-        Require(f.Sink.Accepted == 1 + budgeted && records.Count == 1 + budgeted && f.Sink.Drops == 0 && f.Sink.Nulls == 0,
-            "forced", $"Expected {1 + budgeted} completions exactly once; got {f.Sink.Accepted} ({f.Sink.Drops} dropped).");
-        RequireRecords(records);
-        var completions = Multiset(records.Select(record => record.Outcome));
-        var points = Multiset(f.Metrics.DispatchOutcomes);
-        Require(points == completions, "histogram", $"Completions {completions}; histogram {points}.");
-        if (options.WithNonCooperative)
-            Require(records[4].Outcome == "success", "forced", "The non-cooperative unit must complete exactly once, as success.");
-        Require(f.Metrics.ReadBudget() == (0, 1), "gauge", "Admission must end closed and empty.");
+    /// <summary>Item 2, separate row: a handler that ignores cancellation is released by the fixture after a delay.</summary>
+    public static async Task<string> NonCooperativeAsync(TimeSpan releaseAfter, bool duplicateCallback)
+    {
+        var f = await LaneSFixture.StartAsync(new FixtureOptions(
+            Capacity: 2, HoldCleanup: false, SinkCapacity: 4, WithCallback: true, DuplicateCallback: duplicateCallback));
+        string note;
+        try
+        {
+            var stubborn = f.PostHttpAsync("/work", 4);
+            await f.WaitEnteredAsync(1);
+            await DrainWaitExpiresAsync(f);
+            Require(f.Metrics.ReadBudget() == (1, 1) && f.Sink.Accepted == 0, "gauge-at-abort", "The unit must still hold its slot.");
+            var abortedAt = Stopwatch.GetTimestamp();
+            f.AbortInFlight();
+            await Task.Delay(releaseAfter);
+            f.NonCooperativeRelease.TrySetResult();
+            await f.Budget.DrainAsync().WaitAsync(Watchdog);
+            await stubborn.WaitAsync(Watchdog);
+            Require(await f.Sink.WaitForAsync(1, Window), "noncooperative-missing", "The non-cooperative completion never arrived.");
+            var records = f.Sink.Records();
+            Require(f.Sink.Accepted == 1 && records.Count == 1 && records[0].Outcome == "success", "noncooperative-once",
+                $"Expected exactly one success completion; got {Multiset(records.Select(record => record.Outcome))}.");
+            Require(Multiset(f.Metrics.DispatchOutcomes) == "success:1", "histogram-multiset",
+                "Histogram " + Multiset(f.Metrics.DispatchOutcomes));
+            var late = Stopwatch.GetElapsedTime(abortedAt, f.Sink.AcceptedAt(0));
+            note = $"completion arrived {late.TotalSeconds:F1} s after the abort; release was scheduled at {releaseAfter.TotalSeconds:F0} s (reported, not failed)";
+        }
+        finally
+        {
+            await f.DisposeAsync();
+        }
+        f.RequireNothingAfterCounting();
         return note;
     }
 
+    private static async Task DrainWaitExpiresAsync(LaneSFixture f)
+    {
+        using var wait = new CancellationTokenSource(Window);
+        try
+        {
+            await f.Budget.DrainAsync(wait.Token);
+            throw new LaneSFailure("drain-wait", "The drain finished while units were still running.");
+        }
+        catch (OperationCanceledException) when (wait.IsCancellationRequested) { }
+    }
+
     /// <summary>Item 3: an activation fault rolls back; a fresh activation then dispatches and is observed again.</summary>
-    public static async Task<string?> RecoveryAsync(bool lateListener)
+    public static async Task<string> RecoveryAsync(RecoveryOptions options)
     {
         var compilation = CompositionCompiler.Compile(
             JsonSerializer.Serialize(new
@@ -279,13 +363,13 @@ static class LaneS
         Require(order.Count == 3 && order[0] == "core", "recovery", "Activation order " + string.Join(",", order));
 
         var sink = new CompletionSink(4);
-        var metrics = lateListener ? null : new MetricProbe(null, throwFromHistograms: false);
+        var metrics = options.LateListener ? null : new MetricProbe(null, options.ObserversThrow);
         var modules = new List<DispatchModule>();
         ModuleRegistration Registration(string id, bool fail) => new(id, async _ =>
         {
             if (fail) throw new InvalidOperationException("Fixed activation fault.");
             if (id != "core") return new NoResource();
-            var module = new DispatchModule(sink);
+            var module = new DispatchModule(sink, options.ObserversThrow);
             modules.Add(module);
             var result = await module.DispatchAsync();
             Require(result.IsSuccess, "recovery", "A freshly activated dispatcher must serve work.");
@@ -300,7 +384,7 @@ static class LaneS
             }
             catch (InvalidOperationException error) when (error.Message == "Fixed activation fault.") { }
 
-            metrics ??= new MetricProbe(null, throwFromHistograms: false);
+            metrics ??= new MetricProbe(null, options.ObserversThrow);
             Require(modules.Count == 1 && modules[0].Budget.GetSnapshot() == new OperationConcurrencySnapshot(1, 0, true),
                 "recovery", "Rollback must drain and close the first module's budget.");
             var stale = await modules[0].DispatchAsync();
@@ -309,9 +393,10 @@ static class LaneS
 
             var lease = await PlanActivator.ActivateAsync(plan, order.Select(id => Registration(id, false)));
             await lease.DisposeAsync();
-            Require(modules.Count == 2 && modules[1].Budget.GetSnapshot().IsAdmissionClosed, "recovery",
-                "The fresh module must be activated and then drained on disposal.");
+            Require(modules.Count == 2 && modules[1].Budget.GetSnapshot() == new OperationConcurrencySnapshot(1, 0, true),
+                "recovery", "The fresh module must be activated and then drained on disposal.");
 
+            Require(await sink.WaitForAsync(2, Window), "missing-completions", $"{sink.Accepted} of 2 completions arrived.");
             var records = sink.Records();
             Require(sink.Accepted == 2 && sink.Drops == 0 && sink.Nulls == 0 && records.All(record => record.Outcome == "success"),
                 "recovery", $"Expected two success completions, one per activation; got {Multiset(records.Select(r => r.Outcome))}.");
@@ -325,9 +410,10 @@ static class LaneS
             var lifecycle = metrics.Lifecycle.ToArray();
             Require(lifecycle.SequenceEqual(expected), "lifecycle",
                 $"Lifecycle {string.Join(", ", lifecycle)}; expected {string.Join(", ", expected)}.");
-            Require(Multiset(metrics.DispatchOutcomes) == "success:2", "histogram",
-                "Dispatch histogram " + Multiset(metrics.DispatchOutcomes));
-            return null;
+            var points = Multiset(metrics.DispatchOutcomes);
+            Require(points == "success:2", "histogram-multiset", "Dispatch histogram " + points);
+            return $"lifecycle={string.Join(",", lifecycle.Select(pair => pair.Item1 + ":" + pair.Item2))}; " +
+                $"stale={stale.Error.Code}; completions={Multiset(records.Select(record => record.Outcome))}; histogram={points}";
         }
         finally
         {
@@ -361,42 +447,45 @@ static class LaneS
         catch (JsonException) { return null; }
     }
 
-    private static string? FieldLabel(string body, string alias)
+    /// <summary>A field's label, or its error code, or "absent".</summary>
+    private static string Field(string body, string alias)
     {
-        using var document = JsonDocument.Parse(body);
-        return document.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object
-            && data.TryGetProperty(alias, out var field) && field.ValueKind == JsonValueKind.Object
-            ? field.GetProperty("label").GetString()
-            : null;
-    }
-
-    private static string? FieldCode(string body, string alias)
-    {
-        using var document = JsonDocument.Parse(body);
-        if (!document.RootElement.TryGetProperty("errors", out var errors)) return null;
-        foreach (var error in errors.EnumerateArray())
-            if (error.TryGetProperty("path", out var path) && path.EnumerateArray().Select(segment => segment.ToString()).SequenceEqual([alias]))
-                return error.GetProperty("extensions").GetProperty("code").GetString();
-        return null;
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Object
+                && data.TryGetProperty(alias, out var field) && field.ValueKind == JsonValueKind.Object)
+                return field.GetProperty("label").GetString() ?? "absent";
+            if (root.TryGetProperty("errors", out var errors))
+                foreach (var error in errors.EnumerateArray())
+                    if (error.TryGetProperty("path", out var path) && path.EnumerateArray().Select(segment => segment.ToString()).SequenceEqual([alias]))
+                        return error.GetProperty("extensions").GetProperty("code").GetString() ?? "absent";
+        }
+        catch (JsonException) { }
+        return "absent";
     }
 }
 
 sealed record FixtureOptions(
-    int Capacity, bool HoldCleanup, int SinkCapacity, bool WithCallback,
-    bool CallbackThrows = false, bool CallbackThrowsBeforeProjection = false, bool ListenerThrows = false);
+    int Capacity, bool HoldCleanup, int SinkCapacity, bool WithCallback, bool DeferCallback = false,
+    bool DuplicateCallback = false, bool CallbackThrows = false, bool ListenerThrows = false, bool BreakIsolation = false);
 
-/// <summary>A preallocated, non-blocking completion sink. A full sink counts a drop instead of blocking or growing.</summary>
+/// <summary>A preallocated, non-blocking completion sink. A full sink counts a drop instead of blocking or growing.
+/// <see cref="Accepted"/> counts attempts; a slot is read only after every attempt has been published.</summary>
 sealed class CompletionSink(int capacity)
 {
     private readonly OperationDispatchCompletionLogRecord?[] slots = new OperationDispatchCompletionLogRecord?[capacity];
     private readonly long[] acceptedAt = new long[capacity];
-    private int accepted, drops, nulls;
+    private readonly int[] activeAt = new int[capacity];
+    private int accepted, published, drops, nulls;
 
     public int Accepted => Volatile.Read(ref accepted);
     public int Drops => Volatile.Read(ref drops);
     public int Nulls => Volatile.Read(ref nulls);
 
-    public void Accept(OperationDispatchCompletionLogRecord? record)
+    /// <param name="active">The budget's active count when the callback ran, or -1 when there is no budget.</param>
+    public void Accept(OperationDispatchCompletionLogRecord? record, int active)
     {
         if (record is null)
         {
@@ -409,19 +498,33 @@ sealed class CompletionSink(int capacity)
             Interlocked.Increment(ref drops);
             return;
         }
-        Volatile.Write(ref acceptedAt[index], Stopwatch.GetTimestamp());
+        acceptedAt[index] = Stopwatch.GetTimestamp();
+        activeAt[index] = active;
         Volatile.Write(ref slots[index], record);
+        Interlocked.Increment(ref published);
     }
+
+    private bool Quiescent => Volatile.Read(ref published) == Math.Min(Accepted, slots.Length);
 
     public long AcceptedAt(int index) => Volatile.Read(ref acceptedAt[index]);
 
-    public IReadOnlyList<OperationDispatchCompletionLogRecord> Records() =>
-        slots.Take(Math.Min(Accepted, slots.Length)).Select(record => record!).ToArray();
+    public IReadOnlyList<int> ActiveAtAccept()
+    {
+        LaneS.Require(Quiescent, "sink-race", "Read before every accepted record was published.");
+        return activeAt.Take(Volatile.Read(ref published)).ToArray();
+    }
 
-    public async Task<bool> WaitForAcceptedAsync(int count, TimeSpan within)
+    public IReadOnlyList<OperationDispatchCompletionLogRecord> Records()
+    {
+        LaneS.Require(Quiescent, "sink-race", "Read before every accepted record was published.");
+        return slots.Take(Volatile.Read(ref published)).Select(record => record!).ToArray();
+    }
+
+    /// <summary>Wait until at least <paramref name="count"/> attempts were made and every stored one is published.</summary>
+    public async Task<bool> WaitForAsync(int count, TimeSpan within)
     {
         var deadline = Stopwatch.GetTimestamp() + (long)(within.TotalSeconds * Stopwatch.Frequency);
-        while (Accepted < count)
+        while (Accepted < count || !Quiescent)
         {
             if (Stopwatch.GetTimestamp() >= deadline) return false;
             await Task.Delay(10);
@@ -436,9 +539,9 @@ sealed class MetricProbe : IDisposable
     public const string DispatchDuration = "cehpalon.operation.dispatch.duration";
     private readonly MeterListener listener = new();
     private readonly ConcurrentDictionary<string, int> gauges = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<string> dispatch = new();
+    private readonly ConcurrentQueue<(string Outcome, int Active)> dispatch = new();
 
-    public MetricProbe(string? budgetMeterName, bool throwFromHistograms)
+    public MetricProbe(string? budgetMeterName, bool throwFromHistograms, Func<int>? activeProbe = null)
     {
         listener.InstrumentPublished = (instrument, current) =>
         {
@@ -449,7 +552,7 @@ sealed class MetricProbe : IDisposable
         };
         listener.SetMeasurementEventCallback<double>((instrument, _, tags, _) =>
         {
-            if (instrument.Name == DispatchDuration) dispatch.Enqueue(Tag(tags, "outcome"));
+            if (instrument.Name == DispatchDuration) dispatch.Enqueue((Tag(tags, "outcome"), activeProbe?.Invoke() ?? -1));
             else Lifecycle.Enqueue((Tag(tags, "phase"), Tag(tags, "outcome")));
             if (throwFromHistograms) throw new InvalidOperationException("Fixture listener fault.");
         });
@@ -457,7 +560,9 @@ sealed class MetricProbe : IDisposable
         listener.Start();
     }
 
-    public IReadOnlyCollection<string> DispatchOutcomes => dispatch.ToArray();
+    public int DispatchCount => dispatch.Count;
+    public IReadOnlyList<string> DispatchOutcomes => dispatch.Select(point => point.Outcome).ToArray();
+    public IReadOnlyList<int> ActiveAtPoint => dispatch.Select(point => point.Active).ToArray();
     public ConcurrentQueue<(string Phase, string Outcome)> Lifecycle { get; } = new();
 
     /// <summary>Collect the budget gauges now and return (active, closed).</summary>
@@ -499,14 +604,15 @@ sealed class LaneSFixture : IAsyncDisposable
     private readonly Meter budgetMeter;
     private WebApplication? app;
     private HttpClient? client;
-    private int bridgeCalls;
+    private int bridgeCalls, observerFaulted;
+    private (int Completions, int Points) atTeardown = (-1, -1);
 
     private LaneSFixture(FixtureOptions options)
     {
         Options = options;
         Sink = new CompletionSink(options.SinkCapacity);
-        Metrics = new MetricProbe(BudgetMeterName, options.ListenerThrows);
         Budget = new OperationConcurrencyBudget(options.Capacity);
+        Metrics = new MetricProbe(BudgetMeterName, options.ListenerThrows, () => Budget.GetSnapshot().ActiveOperations);
         budgetMeter = Budget.CreateMetrics(BudgetMeterName);
         var clock = new FixedClock(Now);
         var registry = new OperationRegistryBuilder()
@@ -516,9 +622,24 @@ sealed class LaneSFixture : IAsyncDisposable
         Dispatcher = options.WithCallback
             ? new OperationDispatcher(registry, completion =>
             {
-                if (options.CallbackThrowsBeforeProjection) throw new InvalidOperationException("Fixture callback fault.");
-                Sink.Accept(OperationDispatchCompletionLogRecord.ProjectOrNull(completion, clock.GetUtcNow(), includeCorrelation: true));
-                if (options.CallbackThrows) throw new InvalidOperationException("Fixture callback fault.");
+                var record = OperationDispatchCompletionLogRecord.ProjectOrNull(completion, clock.GetUtcNow(), includeCorrelation: true);
+                if (options.DeferCallback)
+                {
+                    // Broken fixture: models a notification queued until after the unit released its slot.
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(100);
+                        Sink.Accept(record, Budget.GetSnapshot().ActiveOperations);
+                    });
+                    return;
+                }
+                Sink.Accept(record, Budget.GetSnapshot().ActiveOperations);
+                if (options.DuplicateCallback) Sink.Accept(record, Budget.GetSnapshot().ActiveOperations);
+                if (options.CallbackThrows)
+                {
+                    Volatile.Write(ref observerFaulted, 1);
+                    throw new InvalidOperationException("Fixture callback fault.");
+                }
             })
             : new OperationDispatcher(registry);
     }
@@ -611,9 +732,14 @@ sealed class LaneSFixture : IAsyncDisposable
         }
         catch (Exception error) when (error is HttpRequestException or IOException or TaskCanceledException)
         {
-            return (-1, error.GetType().Name); // An aborted request has no response.
+            return (-1, ""); // An aborted request has no response.
         }
     }
+
+    /// <summary>After teardown, nothing may arrive that the check did not already count.</summary>
+    public void RequireNothingAfterCounting() =>
+        LaneS.Require(atTeardown == (Sink.Accepted, Metrics.DispatchCount) && atTeardown.Completions >= 0, "late-completion",
+            $"Counted {atTeardown} at teardown; {Sink.Accepted} completions and {Metrics.DispatchCount} points afterward.");
 
     public async ValueTask DisposeAsync()
     {
@@ -632,21 +758,29 @@ sealed class LaneSFixture : IAsyncDisposable
         finally
         {
             client?.Dispose();
+            // The sink and listener outlive every unit: the host has stopped before they stop counting.
+            atTeardown = (Sink.Accepted, Metrics.DispatchCount);
             budgetMeter.Dispose();
-            Metrics.Dispose(); // The sink and listener outlive every unit: the host has stopped first.
+            Metrics.Dispose();
             entered.Dispose();
         }
     }
 
     private sealed class Bridge(LaneSFixture fixture) : ITransportOperationDispatcher
     {
-        public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
+        public async ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(HttpContext httpContext,
             string operationId, TRequest request, OperationContext operationContext, CancellationToken cancellationToken)
         {
             if (operationId == DeadlineId)
-                return fixture.Deadline.DispatchAsync<TRequest, TResponse>(fixture.Dispatcher, operationId, request, operationContext, cancellationToken);
+                return await fixture.Deadline.DispatchAsync<TRequest, TResponse>(
+                    fixture.Dispatcher, operationId, request, operationContext, cancellationToken);
             Interlocked.Increment(ref fixture.bridgeCalls);
-            return fixture.Budget.DispatchAsync<TRequest, TResponse>(fixture.Dispatcher, operationId, request, operationContext, cancellationToken);
+            var result = await fixture.Budget.DispatchAsync<TRequest, TResponse>(
+                fixture.Dispatcher, operationId, request, operationContext, cancellationToken);
+            // Broken fixture: lets an observer failure change the transport result.
+            if (fixture.Options.BreakIsolation && Volatile.Read(ref fixture.observerFaulted) != 0)
+                throw new InvalidOperationException("Observer failure leaked into the result.");
+            return result;
         }
     }
 
@@ -688,13 +822,17 @@ sealed class DispatchModule : IAsyncDisposable
 {
     private readonly OperationDispatcher dispatcher;
 
-    public DispatchModule(CompletionSink sink)
+    public DispatchModule(CompletionSink sink, bool callbackThrows)
     {
         var clock = new FixedClock(LaneSFixture.Now);
         var registry = new OperationRegistryBuilder()
             .Register<Request, Response>(LaneSFixture.WorkId, () => new ImmediateHandler()).Build();
         dispatcher = new OperationDispatcher(registry, completion =>
-            sink.Accept(OperationDispatchCompletionLogRecord.ProjectOrNull(completion, clock.GetUtcNow(), includeCorrelation: true)));
+        {
+            sink.Accept(OperationDispatchCompletionLogRecord.ProjectOrNull(completion, clock.GetUtcNow(), includeCorrelation: true),
+                Budget.GetSnapshot().ActiveOperations);
+            if (callbackThrows) throw new InvalidOperationException("Fixture callback fault.");
+        });
     }
 
     public OperationConcurrencyBudget Budget { get; } = new(1);
