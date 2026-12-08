@@ -23,6 +23,7 @@ on:
       - Tests/Identity.ContractTests/**
       - Tests/Tenancy.ContractTests/**
       - Tests/Telemetry.ContractTests/**
+      - Tests/ShutdownVisibility.ContractTests/**
       - Tests/Http.ContractTests/**
       - Tests/GraphQL.ContractTests/**
       - Tests/Tooling.ContractTests/**
