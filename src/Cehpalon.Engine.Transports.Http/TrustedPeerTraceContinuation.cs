@@ -9,19 +9,25 @@ namespace Cehpalon.Engine.Transports.Http;
 
 /// <summary>
 /// Experimental (M0) opt-in step that continues one validated W3C <c>traceparent</c> only for a peer whose TLS
-/// client certificate, presented at the handshake, the host allowlists. It is ADR-0056 mechanism B.
+/// client certificate the host allowlists. It is ADR-0056 mechanism B.
 /// </summary>
 /// <remarks>
 /// <para>Every other request is left unchanged, so a host pairs this step with <see cref="LocalRootIngressPropagator"/>.
 /// For an allowlisted peer with exactly one value accepted by <see cref="TraceParent.ParseOrNull"/>, the step starts
 /// one request-scoped server activity from <see cref="Source"/>. Its parent is the caller's trace and span ID, marked
-/// remote. Its flags are the local recording decision for hosting's request activity, never the caller's flags.</para>
+/// remote. Its flags are the local recording decision for hosting's request activity, never the caller's flags.
+/// Listeners the host adds to <see cref="Source"/> may still choose to record more.</para>
 /// <para><c>tracestate</c>, <c>baggage</c> and other headers are never applied. No response header is written, and no
 /// status, error or result changes. The step is not a tenant, authorization or authentication authority, and it never
 /// reads IP addresses, ports, forwarded headers, end-user claims or tenant selection.</para>
+/// <para>The certificate is read from <see cref="ConnectionInfo.ClientCertificate"/>, which is the handshake
+/// certificate only while nothing replaces the TLS connection feature. Never run this step behind
+/// <c>UseCertificateForwarding</c> or any middleware that sets a certificate from a header: a forwarded public
+/// certificate proves no private-key possession.</para>
 /// <para>The host owns the allowlist, the certificate chain and revocation policy, and the connection-age exposure
-/// described in ADR-0056. The allowlist predicate is evaluated on every request. Kestrel checks the chain only at
-/// the handshake. This type requests no certificate, so it never triggers renegotiation.</para>
+/// described in ADR-0056. The allowlist predicate is evaluated on every request. If it throws, the request stays on
+/// the local root. Kestrel checks the chain only at the handshake. This type requests no certificate, so it never
+/// triggers renegotiation.</para>
 /// <para>It makes no qualification, overhead or production claim.</para>
 /// </remarks>
 public sealed class TrustedPeerTraceContinuation : IDisposable
@@ -65,7 +71,10 @@ public sealed class TrustedPeerTraceContinuation : IDisposable
         return ContinuedParentOrNull(context) is { } parent ? RunContinuedAsync(context, next, parent) : next(context);
     }
 
-    /// <summary>Stop listening and dispose <see cref="Source"/>. Later requests pass through unchanged.</summary>
+    /// <summary>
+    /// Stop listening and dispose <see cref="Source"/>. Call it after the server has stopped: activities still in
+    /// flight would otherwise lose their stop notifications. Later requests pass through unchanged.
+    /// </summary>
     public void Dispose()
     {
         listener.Dispose();
@@ -74,12 +83,20 @@ public sealed class TrustedPeerTraceContinuation : IDisposable
 
     private ActivityContext? ContinuedParentOrNull(HttpContext context)
     {
-        if (context.Connection.ClientCertificate is not { } certificate || !isAllowlistedPeer(certificate)) return null;
+        if (context.Connection.ClientCertificate is not { } certificate) return null;
         if (TraceParent.ParseOrNull(context.Request.Headers.TraceParent.ToArray()) is not { } parent) return null;
+        if (!IsAllowlisted(certificate)) return null;
         // Flags come from the local decision already made for hosting's request activity, never from the caller.
         var hosting = context.Features.Get<IHttpActivityFeature>()?.Activity;
         var flags = hosting?.Recorded == true ? ActivityTraceFlags.Recorded : ActivityTraceFlags.None;
         return new ActivityContext(parent.TraceId, parent.ParentSpanId, flags, traceState: null, isRemote: true);
+    }
+
+    // A faulting host predicate must not change the request's status: the request stays on the local root.
+    private bool IsAllowlisted(X509Certificate2 certificate)
+    {
+        try { return isAllowlistedPeer(certificate); }
+        catch (Exception) { return false; }
     }
 
     private async Task RunContinuedAsync(HttpContext context, RequestDelegate next, ActivityContext parent)

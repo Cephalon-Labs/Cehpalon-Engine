@@ -38,12 +38,13 @@ The one-hour window removes any timing dependence. The fixture principal is not 
 
 The `trusted-peer-*` checks cover ADR-0056 mechanism B, `TrustedPeerTraceContinuation`. They use loopback HTTPS (HTTP/1.1 and HTTP/2) with real client certificates from an in-process fixture CA, `AllowCertificate`, the local-root propagator and a real Core dispatcher with a completion callback. The fixture CA has no revocation data, so the chain is checked with revocation off.
 
-- An allowlisted peer is continued as a remote parent, and the completion carries the continued trace. Caller flags `00` and `01` are both recorded when hosting records, and both continued but unrecorded under `PropagationData` or when hosting creates no activity. `tracestate` and `baggage` are not applied.
+- An allowlisted peer is continued as a remote parent, and the completion carries the continued trace. Caller flags `00` and `01` are both recorded when hosting records. Both are continued but unrecorded under `PropagationData`, and when hosting creates no activity, which the check confirms. `tracestate` and `baggage` are not applied.
 - These stay local roots with local completion IDs: no certificate; a valid-chain certificate that is not allowlisted, with or without forwarded and client-certificate headers; and, from an allowlisted peer, a missing, malformed, version-`ff`, oversize, uppercase or comma-joined value, or two separate header fields sent over a raw TLS connection.
 - A self-signed certificate is refused at the handshake, and nothing is dispatched.
-- Over HTTP/2, 8 allowlisted streams on one connection and 8 streams on a non-allowlisted connection overlap. Each continues only its own value or stays local.
+- Over HTTP/2, 8 allowlisted streams share one connection and overlap on it, measured per connection, while 8 streams run on a non-allowlisted connection. Each continues only its own value or stays local.
 - Removing the peer from the allowlist takes effect on the next request on the same HTTP/1.1 or HTTP/2 connection.
-- On success, a dispatcher fault (500) and a client abort, each step activity gives exactly one stop notification, and middleware outside the step sees hosting's activity as current afterwards.
+- On success, a dispatcher fault (500) and a client abort, each step activity gives exactly one stop notification. Middleware outside the step sees hosting's activity as current afterwards. That is only a regression guard: an async step's `AsyncLocal` writes cannot reach it. The restore inside the step is not observed by these checks.
+- A predicate that throws leaves the request on the local root with status 200, and is not consulted without a valid value.
 - Argument checks, and pass-through after the step is disposed.
 
 The fixture principal stands in for host authentication; it is not a JWT or IdP proof. Only Windows has been run locally.

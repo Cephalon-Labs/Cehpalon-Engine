@@ -1027,7 +1027,8 @@ var peerAllowlist = new ConcurrentDictionary<string, byte>(StringComparer.Ordina
 peerAllowlist[PeerPki.Thumb(peerPki.Allowed)] = 0;
 const string peerSourceName = "Cehpalon.Tests.TrustedPeer";
 
-async Task<PeerHost> StartPeerHostAsync(Func<Input, CancellationToken, ValueTask>? during = null)
+async Task<PeerHost> StartPeerHostAsync(Func<Input, CancellationToken, ValueTask>? during = null,
+    Func<X509Certificate2, bool>? isAllowlistedPeer = null)
 {
     var host = new PeerHost();
     var registry = new OperationRegistryBuilder().Register<Input, Output>(binding.OperationId,
@@ -1048,15 +1049,21 @@ async Task<PeerHost> StartPeerHostAsync(Func<Input, CancellationToken, ValueTask
     builder.Services.AddSingleton<DistributedContextPropagator>(new LocalRootIngressPropagator());
     builder.Services.AddAuthorization();
     host.Continuation = new TrustedPeerTraceContinuation(peerSourceName,
-        certificate => peerAllowlist.ContainsKey(PeerPki.Thumb(certificate)));
+        isAllowlistedPeer ?? (certificate => peerAllowlist.ContainsKey(PeerPki.Thumb(certificate))));
     host.App = builder.Build();
     host.App.Use(async (http, next) =>
     {
         // Fixture bookkeeping only: which connection served which request, and what is current once the step returns.
         var id = http.Request.Headers["x-fixture-id"].ToString();
-        if (id.Length > 0) host.Connections[id] = http.Connection.Id;
-        await next(http);
-        if (id.Length > 0) host.CurrentAfterStep[id] = ReferenceEquals(Activity.Current, http.Features.Get<IHttpActivityFeature>()?.Activity);
+        var hostingActivity = http.Features.Get<IHttpActivityFeature>()?.Activity;
+        if (id.Length > 0)
+        {
+            host.Connections[id] = http.Connection.Id;
+            host.HostingActivityPresent[id] = hostingActivity is not null;
+        }
+        // Regression guard only: an async step's AsyncLocal writes cannot reach this middleware anyway.
+        try { await next(http); }
+        finally { if (id.Length > 0) host.CurrentAfterStep[id] = ReferenceEquals(Activity.Current, hostingActivity); }
     });
     // Trusted fixture principal standing in for host authentication; not a protocol proof.
     host.App.Use(async (http, next) =>
@@ -1154,7 +1161,10 @@ await Check("trusted-peer-step-keeps-continuity-when-local-policy-does-not-recor
         foreach (var flags in new[] { "00", "01" })
         {
             var value = PeerTraceParent(flags);
-            AssertContinued(host, await SendPeerAsync(host, client, [value]), value, recorded: false);
+            var result = await SendPeerAsync(host, client, [value]);
+            AssertContinued(host, result, value, recorded: false);
+            Assert(host.HostingActivityPresent[result.Id.ToString()] == hostingResult.HasValue,
+                "Hosting activity presence did not match the sampling mode " + hostingResult);
         }
     }
 });
@@ -1220,9 +1230,10 @@ await Check("trusted-peer-step-isolates-concurrent-http2-streams-and-connections
         Assert(result.Version == HttpVersion.Version20, "Not HTTP/2: " + result.Version);
         if (trusted) AssertContinued(host, result, value, recorded: true); else AssertLocal(host, result, value);
     }
-    Assert(host.PeakInFlight > 1, "Requests did not overlap: " + host.PeakInFlight);
-    Assert(sends.Where(s => s.Trusted).Select(s => host.Connections[s.Result.Result.Id.ToString()]).Distinct().Count() == 1,
-        "Allowlisted streams did not share one connection.");
+    var trustedConnections = sends.Where(s => s.Trusted).Select(s => host.Connections[s.Result.Result.Id.ToString()]).Distinct().ToArray();
+    Assert(trustedConnections.Length == 1, "Allowlisted streams did not share one connection.");
+    Assert(host.PeakInFlightByConnection[trustedConnections[0]] > 1,
+        "Allowlisted streams did not overlap on their connection: " + host.PeakInFlightByConnection[trustedConnections[0]]);
 });
 
 await Check("trusted-peer-allowlist-removal-applies-to-next-request-on-same-connection", async () =>
@@ -1282,10 +1293,31 @@ await Check("trusted-peer-step-stops-its-activity-once-on-fault-and-client-abort
     try { using var _ = await pending; throw new InvalidOperationException("The aborted request completed."); }
     catch (OperationCanceledException) { }
     var deadline = DateTime.UtcNow.AddSeconds(10);
-    while ((started.Count != 3 || stops.Count != 3) && DateTime.UtcNow < deadline) await Task.Delay(20);
+    string[] lifecycleIds = [ok.Id.ToString(), "9001", "9002"];
+    while ((started.Count != 3 || stops.Count != 3 || !lifecycleIds.All(host.CurrentAfterStep.ContainsKey)) && DateTime.UtcNow < deadline)
+        await Task.Delay(20);
     Assert(started.Count == 3, "Started step activities: " + started.Count);
     Assert(started.Keys.All(span => stops.TryGetValue(span, out var count) && count == 1), "Each step activity must give one stop notification.");
-    Assert(host.CurrentAfterStep.Values.All(isHosting => isHosting), "Code after the step must see hosting's activity as current.");
+    Assert(lifecycleIds.All(id => host.CurrentAfterStep.TryGetValue(id, out var isHosting) && isHosting),
+        "Middleware outside the step must see hosting's activity as current afterwards.");
+});
+
+await Check("trusted-peer-predicate-fault-keeps-local-root-and-status", async () =>
+{
+    using var hosting = ListenHosting(ActivitySamplingResult.AllDataAndRecorded);
+    var calls = 0;
+    await using var host = await StartPeerHostAsync(isAllowlistedPeer: _ =>
+    {
+        Interlocked.Increment(ref calls);
+        throw new InvalidOperationException("private predicate fault");
+    });
+    using var allowed = PeerClient(peerPki, peerPki.Allowed, HttpVersion.Version11);
+    // Without a valid value the predicate is not consulted at all.
+    AssertLocal(host, await SendPeerAsync(host, allowed, null));
+    Assert(Volatile.Read(ref calls) == 0, "The predicate ran for a request without a valid traceparent.");
+    var value = PeerTraceParent("01");
+    AssertLocal(host, await SendPeerAsync(host, allowed, [value]), value);
+    Assert(Volatile.Read(ref calls) == 1, "The predicate did not run for a valid traceparent.");
 });
 
 await Check("trusted-peer-step-validates-arguments-and-passes-through-after-dispose", async () =>
@@ -1560,8 +1592,9 @@ sealed class PeerHost : IAsyncDisposable
     public ConcurrentDictionary<int, PeerObservation> Observations { get; } = new();
     public ConcurrentDictionary<string, string> Connections { get; } = new(StringComparer.Ordinal);
     public ConcurrentDictionary<string, bool> CurrentAfterStep { get; } = new(StringComparer.Ordinal);
-    public int InFlight;
-    public int PeakInFlight;
+    public ConcurrentDictionary<string, bool> HostingActivityPresent { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, int> InFlightByConnection { get; } = new(StringComparer.Ordinal);
+    public ConcurrentDictionary<string, int> PeakInFlightByConnection { get; } = new(StringComparer.Ordinal);
 
     public async ValueTask DisposeAsync()
     {
@@ -1579,12 +1612,11 @@ sealed class PeerHandler(PeerHost host, Func<Input, CancellationToken, ValueTask
             host.Observations[request.Id] = new(activity.TraceId.ToHexString(), activity.SpanId, activity.ParentSpanId,
                 activity.HasRemoteParent, activity.Recorded, activity.Source.Name, activity.OperationName,
                 activity.TraceStateString, activity.Baggage.Count());
-        var inFlight = Interlocked.Increment(ref host.InFlight);
-        int peak;
-        while (inFlight > (peak = Volatile.Read(ref host.PeakInFlight)) &&
-               Interlocked.CompareExchange(ref host.PeakInFlight, inFlight, peak) != peak) { }
+        var connection = host.Connections.GetValueOrDefault(request.Id.ToString()) ?? "";
+        var inFlight = host.InFlightByConnection.AddOrUpdate(connection, 1, (_, count) => count + 1);
+        host.PeakInFlightByConnection.AddOrUpdate(connection, inFlight, (_, peak) => Math.Max(peak, inFlight));
         try { if (during is not null) await during(request, cancellationToken); }
-        finally { Interlocked.Decrement(ref host.InFlight); }
+        finally { host.InFlightByConnection.AddOrUpdate(connection, 0, (_, count) => count - 1); }
         return OperationResult<Output>.Success(new Output("peer"));
     }
 }
