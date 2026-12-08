@@ -1482,7 +1482,8 @@ Check("small-api-subject-rate-limit-is-opt-in-429-and-subject-keyed", () =>
         "if (requestsPerMinutePerSubject is int permits)",
         "o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;",
         "PermitLimit = permits, Window = TimeSpan.FromMinutes(1), QueueLimit = 0",
-        "http.User.FindFirst(\"iss\")", "http.User.FindFirst(\"sub\")",
+        "JwtFixture.One(http.User, \"iss\")", "JwtFixture.One(http.User, \"sub\")",
+        ": RateLimitPartition.GetNoLimiter(\"unauthenticated\"));",
         "if (requestsPerMinutePerSubject is not null) app.UseRateLimiter();",
         "TransportCatalog.MapHttp(requestsPerMinutePerSubject is null ? app : app.MapGroup(\"\").RequireRateLimiting(SubjectRatePolicy));",
         "if (requestsPerMinutePerSubject is not null) graphQLEndpoint.RequireRateLimiting(SubjectRatePolicy);",
@@ -1491,7 +1492,10 @@ Check("small-api-subject-rate-limit-is-opt-in-429-and-subject-keyed", () =>
     var authorization = host.IndexOf("app.UseAuthentication();app.UseAuthorization();", StringComparison.Ordinal);
     var limiter = host.IndexOf("app.UseRateLimiter();", StringComparison.Ordinal);
     Assert(authorization >= 0 && limiter > authorization, "The limiter must follow authentication and authorization.");
-    Assert(!host.Contains("Request.Headers", StringComparison.Ordinal), "The partition must not read caller headers.");
+    var partitionStart = host.IndexOf("public static string? SubjectPartition(HttpContext http)", StringComparison.Ordinal);
+    var partitionEnd = host.IndexOf("public static ActivationPlan Compile", partitionStart, StringComparison.Ordinal);
+    Assert(partitionStart >= 0 && partitionEnd > partitionStart
+        && !host[partitionStart..partitionEnd].Contains("Request", StringComparison.Ordinal), "The partition must not read request input.");
     Assert(program.Contains("\"--max-requests-per-minute-per-subject\"", StringComparison.Ordinal)
         && program.Contains("Failure(\"usage.max_requests_per_minute_per_subject\", 2)", StringComparison.Ordinal)
         && program.Contains("SelfTest.RunRateLimit(options[\"--output\"])", StringComparison.Ordinal));

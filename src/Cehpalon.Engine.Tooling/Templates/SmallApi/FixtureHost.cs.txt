@@ -140,9 +140,11 @@ public sealed class FixtureHost : IAsyncDisposable
         int? maximumConcurrentOperations = null, int? maximumConcurrentOperationsPerTenant = null, int? requestsPerMinutePerSubject = null) =>
         Start(configuration, tls.Server, jwt.PublicKey, maximumConcurrentOperations, maximumConcurrentOperationsPerTenant, requestsPerMinutePerSubject);
     // Validated JWT issuer and subject only; caller headers, tenant fields and bodies are never partition input.
-    public static string SubjectPartition(HttpContext http) =>
-        http.User.Identity?.IsAuthenticated == true && http.User.FindFirst("iss")?.Value is { Length: > 0 } issuer
-            && http.User.FindFirst("sub")?.Value is { Length: > 0 } subject ? "subject:" + issuer + "\n" + subject : "anonymous";
+    // Null means unauthenticated: those callers are not limited, so they cannot turn a client's 401 into 429.
+    public static string? SubjectPartition(HttpContext http) =>
+        http.User.Identity?.IsAuthenticated == true && JwtFixture.One(http.User, "iss") is { Length: > 0 } issuer
+            && JwtFixture.One(http.User, "sub") is { Length: > 0 } subject
+            ? issuer.Length.ToString(CultureInfo.InvariantCulture) + ":" + issuer + subject : null;
     public static ActivationPlan Compile(string configuration)
     {
         var descriptors=new List<ModuleDescriptor>{new("host",ModuleRole.Support),new("api",ModuleRole.EntryPoint,["host"]),new("graphql",ModuleRole.EntryPoint,["host"])};
@@ -192,8 +194,10 @@ public sealed class FixtureHost : IAsyncDisposable
                 {
                     // Explicit 429: the framework default 503 would collide with operation.capacity_exceeded.
                     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-                    o.AddPolicy(SubjectRatePolicy, http => RateLimitPartition.GetFixedWindowLimiter(SubjectPartition(http),
-                        _ => new FixedWindowRateLimiterOptions { PermitLimit = permits, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+                    o.AddPolicy(SubjectRatePolicy, http => SubjectPartition(http) is { } key
+                        ? RateLimitPartition.GetFixedWindowLimiter(key,
+                            _ => new FixedWindowRateLimiterOptions { PermitLimit = permits, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 })
+                        : RateLimitPartition.GetNoLimiter("unauthenticated"));
                 });
             if(enabled.Contains("graphql"))
             {
