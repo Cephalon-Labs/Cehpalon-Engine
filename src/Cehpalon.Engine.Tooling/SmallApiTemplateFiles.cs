@@ -165,6 +165,19 @@ Its caller owns collection and disposal. Run --self-test-live-metrics --output
 <new-report.json> for protected HTTP/GraphQL traffic with periodic collection and
 an admitted write held across shutdown.
 
+Optional --max-requests-per-minute-per-subject <positive-int> on --serve adds
+ASP.NET Core's built-in rate limiter to the enabled HTTP and GraphQL entrypoints.
+It is a fixed one-minute window with no queue, keyed by the validated JWT issuer
+and subject, and both entrypoints share each subject's permits. Caller headers,
+tenant fields and bodies are not partition input. Unauthenticated callers are not
+limited, so they keep their 401 and cannot spend a client's permits; they do no
+business work. The limiter is in memory, per process, and resets on restart. A
+rejection is HTTP 429 with an empty body and no Retry-After header, before body
+validation, tenant authority and business handlers. It is
+separate from the 503 or field-level operation.capacity_exceeded of the
+concurrency limits. Run --self-test-rate-limit --output <new-report.json> for
+the protected HTTPS check. No throughput or fairness claim.
+
 Type `stop` followed by Enter, or Ctrl+C, for awaited listener/handler cleanup and
 a stopped JSON report. Redirected stdin EOF alone keeps the host alive without
 polling; an explicit stop command or Ctrl+C remains necessary.

@@ -325,6 +325,76 @@ public static async Task<int> RunDrain(string output)
     return 0;
 }
 
+public static async Task<int> RunRateLimit(string output)
+{
+    output = Path.GetFullPath(output);
+    if (File.Exists(output)) throw new IOException("Use a new report path.");
+    using var tls = new TlsFixture();
+    using var jwt = new JwtFixture();
+    await using var host = new FixtureHost();
+    var configuration = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "appsettings.graphql.json"), Encoding.UTF8);
+    // One permit per subject per minute; the checks finish well inside one window.
+    await host.Start(configuration, tls, jwt, requestsPerMinutePerSubject: 1);
+    using var client = tls.Client(host.Address);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+    var store = host.Store;
+
+    async Task<(HttpStatusCode Status, int BodyBytes)> Read(string? subject, string tenant, bool graphQL, params (string Name, string Value)[] headers)
+    {
+        var input = new GetItem(tenant, 1);
+        using var request = new HttpRequestMessage(HttpMethod.Post, graphQL ? "/graphql" : "/api/catalog/get")
+        {
+            Content = graphQL
+                ? JsonContent.Create(new { query = "query($input:GetItemInput!){catalogItem(input:$input){id}}", variables = new { input } })
+                : JsonContent.Create(input)
+        };
+        if (subject is not null) request.Headers.Authorization = new("Bearer", jwt.Token(subject));
+        foreach (var (name, value) in headers) request.Headers.TryAddWithoutValidation(name, value);
+        using var response = await client.SendAsync(request, deadline.Token);
+        return (response.StatusCode, (await response.Content.ReadAsByteArrayAsync(deadline.Token)).Length);
+    }
+
+    var steps = new List<object>();
+    async Task Expect(string step, Task<(HttpStatusCode Status, int BodyBytes)> call, HttpStatusCode expected, bool emptyBody = false)
+    {
+        var (status, bytes) = await call;
+        if (status != expected || (emptyBody && bytes != 0))
+            throw new InvalidOperationException("Rate-limit step " + step + " returned " + (int)status + ".");
+        steps.Add(new { step, status = (int)status });
+    }
+
+    // The HTTP and GraphQL entrypoints share one subject partition.
+    await Expect("alice-http-admitted", Read("alice", "tenant-a", graphQL: false), HttpStatusCode.OK);
+    await Expect("alice-graphql-limited", Read("alice", "tenant-a", graphQL: true), HttpStatusCode.TooManyRequests, emptyBody: true);
+    await Expect("alice-http-limited", Read("alice", "tenant-a", graphQL: false), HttpStatusCode.TooManyRequests, emptyBody: true);
+    // Caller tenant, subject and correlation headers grant no new partition.
+    await Expect("alice-spoofed-headers-limited", Read("alice", "tenant-a", graphQL: true,
+        ("X-Tenant", "tenant-b"), ("X-User", "bob"), ("X-Correlation-ID", "fresh")), HttpStatusCode.TooManyRequests, emptyBody: true);
+    await Expect("bob-graphql-admitted", Read("bob", "tenant-b", graphQL: true), HttpStatusCode.OK);
+    // Unauthenticated callers are never limited: repeated calls keep their 401, so a flood of them
+    // cannot turn an expired-token client's 401 into 429 on either entrypoint.
+    for (var attempt = 1; attempt <= 2; attempt++)
+    {
+        await Expect("anonymous-http-unauthorized-" + attempt, Read(null, "tenant-a", graphQL: false), HttpStatusCode.Unauthorized);
+        await Expect("anonymous-graphql-unauthorized-" + attempt, Read(null, "tenant-a", graphQL: true), HttpStatusCode.Unauthorized);
+    }
+    if (store.Factories != 2 || store.Reads != 2 || store.Writes != 0 || store.Disposals != 2)
+        throw new InvalidOperationException("Rejected requests reached business handlers.");
+    await host.DisposeAsync();
+    if (host.Counters.HostDisposals != 1 || host.Counters.ForbiddenFactories != 0)
+        throw new InvalidOperationException("The host did not clean up exactly once.");
+
+    Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+    await using var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write);
+    await JsonSerializer.SerializeAsync(file, new
+    {
+        status = "passed", requestsPerMinutePerSubject = 1, rejection = 429, steps,
+        store = new { store.Factories, store.Disposals, store.Reads, store.Writes },
+        scope = "Fixed one-minute window keyed by validated JWT issuer and subject; no throughput or fairness claim."
+    });
+    return 0;
+}
+
 public static async Task<int> RunCapacity(string output, bool tenantLimited = false)
 {
     output = Path.GetFullPath(output);
