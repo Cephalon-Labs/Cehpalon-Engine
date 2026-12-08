@@ -1469,6 +1469,36 @@ Check("small-api-exact-files-determinism-and-profile-specific-validation", () =>
         "Small API config must not be silently accepted by the portable catalog.");
 });
 
+Check("small-api-subject-rate-limit-is-opt-in-429-and-subject-keyed", () =>
+{
+    // Source pins only; the generated --self-test-rate-limit is the behavioral proof.
+    var target = Path.Combine(Scope(), "rate");
+    Assert(Run(SmallArguments(target)).Code == 0);
+    var host = File.ReadAllText(Path.Combine(target, "FixtureHost.cs"));
+    var program = File.ReadAllText(Path.Combine(target, "Program.cs"));
+    var readme = File.ReadAllText(Path.Combine(target, "README.md"));
+    foreach (var expected in new[]
+    {
+        "if (requestsPerMinutePerSubject is int permits)",
+        "o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;",
+        "PermitLimit = permits, Window = TimeSpan.FromMinutes(1), QueueLimit = 0",
+        "http.User.FindFirst(\"iss\")", "http.User.FindFirst(\"sub\")",
+        "if (requestsPerMinutePerSubject is not null) app.UseRateLimiter();",
+        "TransportCatalog.MapHttp(requestsPerMinutePerSubject is null ? app : app.MapGroup(\"\").RequireRateLimiting(SubjectRatePolicy));",
+        "if (requestsPerMinutePerSubject is not null) graphQLEndpoint.RequireRateLimiting(SubjectRatePolicy);",
+    })
+        Assert(host.Contains(expected, StringComparison.Ordinal), "Generated host lacks: " + expected);
+    var authorization = host.IndexOf("app.UseAuthentication();app.UseAuthorization();", StringComparison.Ordinal);
+    var limiter = host.IndexOf("app.UseRateLimiter();", StringComparison.Ordinal);
+    Assert(authorization >= 0 && limiter > authorization, "The limiter must follow authentication and authorization.");
+    Assert(!host.Contains("Request.Headers", StringComparison.Ordinal), "The partition must not read caller headers.");
+    Assert(program.Contains("\"--max-requests-per-minute-per-subject\"", StringComparison.Ordinal)
+        && program.Contains("Failure(\"usage.max_requests_per_minute_per_subject\", 2)", StringComparison.Ordinal)
+        && program.Contains("SelfTest.RunRateLimit(options[\"--output\"])", StringComparison.Ordinal));
+    Assert(readme.Contains("--max-requests-per-minute-per-subject", StringComparison.Ordinal)
+        && readme.Contains("No throughput or fairness claim.", StringComparison.Ordinal));
+});
+
 foreach (var capability in new[] { "worker", "database", "cache", "broker", "ai", "retrieval" })
 {
     Check("small-api-pure-validation-rejects-unsupported-" + capability, () =>

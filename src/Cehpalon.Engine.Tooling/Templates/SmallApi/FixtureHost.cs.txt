@@ -6,6 +6,7 @@ using System.Net.Sockets;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading.RateLimiting;
 using Cehpalon.Engine.Composition;
 using Cehpalon.Engine.Core;
 using Cehpalon.Engine.Identity;
@@ -14,6 +15,7 @@ using Cehpalon.Engine.Transports.Http;
 using Cehpalon.Engine.Transports.GraphQL;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.IdentityModel.Tokens;
 
@@ -132,9 +134,15 @@ public sealed class FixtureHost : IAsyncDisposable
     public Uri Address=>new(Application!.Urls.Single());
     private ActivationLease? lease;
     public static string Config(bool api,bool graphql,bool worker=false)=>System.Text.Json.JsonSerializer.Serialize(new{Cehpalon=new{SchemaVersion=1,Architecture="Modular",Topology="SingleProcess",Pattern="RequestReply",Modules=new{api=new{Enabled=api},graphql=new{Enabled=graphql},worker=new{Enabled=worker}}}});
+    public const string SubjectRatePolicy = "subject-rate";
+    public int? RequestsPerMinutePerSubject { get; private set; }
     public Task Start(string configuration, TlsFixture tls, JwtFixture jwt,
-        int? maximumConcurrentOperations = null, int? maximumConcurrentOperationsPerTenant = null) =>
-        Start(configuration, tls.Server, jwt.PublicKey, maximumConcurrentOperations, maximumConcurrentOperationsPerTenant);
+        int? maximumConcurrentOperations = null, int? maximumConcurrentOperationsPerTenant = null, int? requestsPerMinutePerSubject = null) =>
+        Start(configuration, tls.Server, jwt.PublicKey, maximumConcurrentOperations, maximumConcurrentOperationsPerTenant, requestsPerMinutePerSubject);
+    // Validated JWT issuer and subject only; caller headers, tenant fields and bodies are never partition input.
+    public static string SubjectPartition(HttpContext http) =>
+        http.User.Identity?.IsAuthenticated == true && http.User.FindFirst("iss")?.Value is { Length: > 0 } issuer
+            && http.User.FindFirst("sub")?.Value is { Length: > 0 } subject ? "subject:" + issuer + "\n" + subject : "anonymous";
     public static ActivationPlan Compile(string configuration)
     {
         var descriptors=new List<ModuleDescriptor>{new("host",ModuleRole.Support),new("api",ModuleRole.EntryPoint,["host"]),new("graphql",ModuleRole.EntryPoint,["host"])};
@@ -146,10 +154,13 @@ public sealed class FixtureHost : IAsyncDisposable
         return plan;
     }
     public async Task Start(string configuration, X509Certificate2 certificate, SecurityKey publicKey,
-        int? maximumConcurrentOperations = null, int? maximumConcurrentOperationsPerTenant = null)
+        int? maximumConcurrentOperations = null, int? maximumConcurrentOperationsPerTenant = null, int? requestsPerMinutePerSubject = null)
     {
         if (maximumConcurrentOperations is <= 0)
             throw new ArgumentOutOfRangeException(nameof(maximumConcurrentOperations));
+        if (requestsPerMinutePerSubject is <= 0)
+            throw new ArgumentOutOfRangeException(nameof(requestsPerMinutePerSubject));
+        RequestsPerMinutePerSubject = requestsPerMinutePerSubject;
         if (maximumConcurrentOperationsPerTenant is int perTenant &&
             (maximumConcurrentOperations is not int total || perTenant <= 0 || perTenant > total))
             throw new ArgumentOutOfRangeException(nameof(maximumConcurrentOperationsPerTenant));
@@ -176,6 +187,14 @@ public sealed class FixtureHost : IAsyncDisposable
                 o.Events=new JwtBearerEvents{OnTokenValidated=c=>{if(c.Principal is null || !JwtFixture.ExactClaims(c.Principal)) c.Fail("Invalid fixture identity.");return Task.CompletedTask;}};
             });
             builder.Services.AddAuthorization();
+            if (requestsPerMinutePerSubject is int permits)
+                builder.Services.AddRateLimiter(o =>
+                {
+                    // Explicit 429: the framework default 503 would collide with operation.capacity_exceeded.
+                    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                    o.AddPolicy(SubjectRatePolicy, http => RateLimitPartition.GetFixedWindowLimiter(SubjectPartition(http),
+                        _ => new FixedWindowRateLimiterOptions { PermitLimit = permits, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 }));
+                });
             if(enabled.Contains("graphql"))
             {
                 Counters.GraphQLFactories++;
@@ -186,13 +205,20 @@ public sealed class FixtureHost : IAsyncDisposable
             try
             {
                 app.UseAuthentication();app.UseAuthorization();
+                // After routing and authentication so the policy sees the endpoint and the validated subject.
+                if (requestsPerMinutePerSubject is not null) app.UseRateLimiter();
                 app.MapGet("/health",()=>Results.Ok(new{status="ok"}));
                 if(enabled.Contains("api"))
                 {
                     Counters.ApiFactories++;
-                    TransportCatalog.MapHttp(app);
+                    // Without the option the operations map directly on the app, exactly as before.
+                    TransportCatalog.MapHttp(requestsPerMinutePerSubject is null ? app : app.MapGroup("").RequireRateLimiting(SubjectRatePolicy));
                 }
-                if(enabled.Contains("graphql")) app.MapCehpalonGraphQL("/graphql");
+                if(enabled.Contains("graphql"))
+                {
+                    var graphQLEndpoint = app.MapCehpalonGraphQL("/graphql");
+                    if (requestsPerMinutePerSubject is not null) graphQLEndpoint.RequireRateLimiting(SubjectRatePolicy);
+                }
                 Counters.Endpoints=((Microsoft.AspNetCore.Routing.IEndpointRouteBuilder)app).DataSources.SelectMany(x=>x.Endpoints).Count();
                 await app.StartAsync(ct);
                 return new HostResource(app, Counters, budget, tenantBudget);
