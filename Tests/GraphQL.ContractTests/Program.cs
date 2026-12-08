@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -838,6 +839,146 @@ await Check("trusted-peer-step-gives-sibling-graphql-aliases-one-continued-conte
         "A request without the peer certificate adopted the caller trace.");
 });
 
+await Check("sentinel-request-input-stays-out-of-graphql-responses-completion-logs-and-engine-metric-tags", async () =>
+{
+    // Synthetic sentinels in the caller-controlled channels listed below. Engine-owned outputs are checked: HTTP
+    // status, headers and body, projected completion-log fields, and Engine metric tags.
+    const string sentinel = "zq7sentinel";
+    const string callerTrace = "5e471e1a5e471e1a5e471e1a5e471e1a";
+    const string callerSpan = "5e471e1a5e471e1b";
+    // The validator copies request input into its message; the adapter must not return it.
+    OperationBinding<Request, Response> sentinelBinding = new("catalog.sentinel",
+        request => request.Id > 0 ? null : new("bad.validation", "rejected " + request.Tenant));
+    var records = new ConcurrentQueue<OperationDispatchCompletionLogRecord?>();
+    var received = new ConcurrentQueue<string>();
+    var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var registry = new OperationRegistryBuilder().Register<Request, Response>(sentinelBinding.OperationId,
+        () => new SentinelFieldHandler(started)).Build();
+    using var hosting = new ActivityListener
+    {
+        ShouldListenTo = source => source.Name == "Microsoft.AspNetCore",
+        Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+    };
+    ActivitySource.AddActivityListener(hosting);
+    var metricTags = new ConcurrentQueue<string>();
+    void Capture<T>(MeterListener listener) where T : struct => listener.SetMeasurementEventCallback<T>((instrument, _, tags, _) =>
+        metricTags.Enqueue(instrument.Name + ":" + string.Join(",", tags.ToArray().Select(tag =>
+            tag.Key + "=" + Convert.ToString(tag.Value, System.Globalization.CultureInfo.InvariantCulture)))));
+    using var meters = new MeterListener
+    {
+        InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name.StartsWith("Cehpalon.Engine", StringComparison.Ordinal)) listener.EnableMeasurementEvents(instrument);
+        },
+    };
+    Capture<double>(meters);
+    Capture<long>(meters);
+    Capture<int>(meters);
+    meters.Start();
+    var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
+    host.Logging.ClearProviders();
+    host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
+    host.Services.AddSingleton<ITransportOperationDispatcher>(new CoreDispatchBridge(new OperationDispatcher(registry,
+        completion => records.Enqueue(OperationDispatchCompletionLogRecord.ProjectOrNull(completion, DateTimeOffset.UtcNow, true)))));
+    host.Services.AddSingleton<DistributedContextPropagator>(new LocalRootIngressPropagator());
+    host.Services.AddCehpalonGraphQL(new GraphQLOperationCatalog.Builder().AddQuery("sentinelItem", sentinelBinding).Build());
+    await using var app = host.Build();
+    // Receipt proof: the sentinel channels really reach the server.
+    app.Use(async (http, next) =>
+    {
+        received.Enqueue(string.Join("\n", http.Request.Headers.Select(header => header.Key + ":" + header.Value))
+            + "\nquery:" + http.Request.QueryString + "\nlength:" + http.Request.ContentLength);
+        await next(http);
+    });
+    app.Use(async (http, next) =>
+    {
+        // Trusted fixture principal standing in for host authentication; its subject is itself a sentinel.
+        http.User = new ClaimsPrincipal(new ClaimsIdentity([new Claim("sub", sentinel + "-subject")], "test-fixture"));
+        await next(http);
+    });
+    app.MapCehpalonGraphQL();
+    using var startup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    await app.StartAsync(startup.Token);
+    var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    using var loopback = new HttpClient(new SocketsHttpHandler { UseProxy = false, UseCookies = false, ActivityHeadersPropagator = null })
+        { BaseAddress = new Uri(address), Timeout = TimeSpan.FromSeconds(15) };
+    HttpRequestMessage Message(string body, string mediaType = "application/json", bool chunked = false)
+    {
+        var message = new HttpRequestMessage(HttpMethod.Post, "/graphql?q=" + sentinel + "-query") { Content = new StringContent(body, Encoding.UTF8) };
+        message.Content.Headers.ContentType = System.Net.Http.Headers.MediaTypeHeaderValue.Parse(mediaType);
+        if (chunked) message.Headers.TransferEncodingChunked = true;
+        void Add(string name, string value) => Assert(message.Headers.TryAddWithoutValidation(name, value), "Header not accepted: " + name);
+        Add("traceparent", $"00-{callerTrace}-{callerSpan}-01");
+        Add("tracestate", "vendor=" + sentinel + "-state");
+        Add("baggage", "key=" + sentinel + "-baggage");
+        Add("X-Private-Note", sentinel + "-header");
+        Add("Cookie", "session=" + sentinel + "-cookie");
+        return message;
+    }
+    const string typed = "query($input:RequestInput!){item:sentinelItem(input:$input){id label}}";
+    string Typed(int id) => Envelope(typed, new { input = new { tenant = sentinel + "-tenant", id } });
+    var seen = new List<string>();
+    async Task<string> Expect(HttpStatusCode status, HttpRequestMessage message, string? code = null)
+    {
+        using (message)
+        using (var response = await loopback.SendAsync(message))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            Assert(response.StatusCode == status, $"Expected {(int)status}, got {(int)response.StatusCode}: {body}");
+            if (code is not null) Assert(Code(body) == code, $"Expected {code}: {body}");
+            seen.Add((int)response.StatusCode + "|" + string.Join("|", response.Headers.Concat(response.Content.Headers)
+                .Select(header => header.Key + ":" + string.Join(",", header.Value))) + "|" + body);
+            return body;
+        }
+    }
+    using var success = JsonDocument.Parse(await Expect(HttpStatusCode.OK, Message(Typed(1))));
+    Assert(success.RootElement.GetProperty("data").GetProperty("item").GetProperty("label").GetString()!.StartsWith("ok", StringComparison.Ordinal),
+        "Success did not return data.");
+    await Expect(HttpStatusCode.OK, Message(Typed(2)), "resource.conflict");
+    await Expect(HttpStatusCode.OK, Message(Typed(3)), "internal.error");
+    await Expect(HttpStatusCode.OK, Message(Typed(0)), "validation.failed");
+    await Expect(HttpStatusCode.BadRequest, Message("{\"query\":\"" + sentinel + "-envelope\""));
+    await Expect(HttpStatusCode.UnsupportedMediaType, Message(Typed(1), "text/plain; profile=" + sentinel));
+    // Oversize: rejected from the declared length, and from the read loop when no length is declared.
+    var oversize = Envelope(typed, new { input = new { tenant = sentinel + new string('x', 16384), id = 1 } });
+    await Expect(HttpStatusCode.RequestEntityTooLarge, Message(oversize));
+    await Expect(HttpStatusCode.RequestEntityTooLarge, Message(oversize, chunked: true));
+    using (var abort = new CancellationTokenSource())
+    {
+        var pending = loopback.SendAsync(Message(Typed(4)), abort.Token);
+        try { await started.Task.WaitAsync(TimeSpan.FromSeconds(15)); }
+        finally { abort.Cancel(); }
+        try { using var _ = await pending; throw new Exception("The aborted request completed."); }
+        catch (OperationCanceledException) { }
+    }
+    var arrived = string.Join("\n", received);
+    Assert(received.Count == 9, $"Expected nine requests at the server; got {received.Count}.");
+    foreach (var marker in new[] { "-query", "-state", "-baggage", "-header", "-cookie" })
+        Assert(received.All(request => request.Contains(sentinel + marker, StringComparison.Ordinal)), "Not every request carried " + marker);
+    Assert(received.All(request => request.Contains(callerTrace, StringComparison.Ordinal)), "Not every request carried the caller trace.");
+    Assert(received.Count(request => request.EndsWith("\nlength:", StringComparison.Ordinal)) == 1, "The chunked request declared a length: " + arrived);
+    var deadline = DateTime.UtcNow.AddSeconds(15);
+    while (records.Count < 4 && DateTime.UtcNow < deadline) await Task.Delay(20);
+    var logged = records.ToArray();
+    Assert(logged.Length == 4 && logged.All(record => record is not null), $"Expected four field dispatch completions; got {logged.Length}.");
+    string[] outcomes = ["canceled", "failure", "fault", "success"];
+    Assert(logged.Select(record => record!.Outcome).Order().SequenceEqual(outcomes),
+        "Outcomes: " + string.Join(",", logged.Select(record => record!.Outcome)));
+    // The live identity assertion: the projection's fields have fixed vocabularies, so its sentinel scan below is a
+    // regression guard, while these IDs would carry the caller's trace if hosting adopted it.
+    Assert(logged.All(record => record!.TraceId is { Length: 32 } && record.TraceId != callerTrace),
+        "Completion logs must carry a local trace ID, never the caller's.");
+    var rendered = string.Join("\n", logged.SelectMany(record => record!.ToFields())
+        .Select(field => field.Key + "=" + Convert.ToString(field.Value, System.Globalization.CultureInfo.InvariantCulture)));
+    var tags = string.Join("\n", metricTags);
+    foreach (var outcome in outcomes)
+        Assert(metricTags.Any(tag => tag.StartsWith("cehpalon.operation.dispatch.duration:", StringComparison.Ordinal)
+            && tag.EndsWith("=" + outcome, StringComparison.Ordinal)), $"The dispatch histogram did not record {outcome}: {tags}");
+    foreach (var (channel, text) in new[] { ("responses", string.Join("\n", seen)), ("completion logs", rendered), ("metric tags", tags) })
+        foreach (var marker in new[] { sentinel, callerTrace, callerSpan, sentinelBinding.OperationId })
+            Assert(!text.Contains(marker, StringComparison.OrdinalIgnoreCase), $"{channel} leaked {marker}: {text}");
+});
+
 var report=new { scope="Experimental loopback HTTP adapter fixture; no JWT/IdP, tenant authority, TLS or supported-Windows proof",passed=checks.Count-failed,failed,checks };
 var json=JsonSerializer.Serialize(report,new JsonSerializerOptions{WriteIndented=true});
 var output=args.FirstOrDefault(arg=>arg.StartsWith("--output="))?[9..];
@@ -918,6 +1059,24 @@ public sealed class Fixture : ITransportOperationDispatcher
         if(input.Id==6) throw new HotChocolate.GraphQLException(HotChocolate.ErrorBuilder.New().SetMessage("secret GraphQL exception").SetExtension("private","secret").Build());
         if(input.Id==5){Entered.TrySetResult();try{await Task.Delay(Timeout.InfiniteTimeSpan,cancellationToken);}catch(OperationCanceledException){Cancelled.TrySetResult();throw;}}
         return OperationResult<TResponse>.Success((TResponse)(object)new Response(input.Tenant,input.Id,"fixture-"+input.Tenant));
+    }
+}
+
+sealed class SentinelFieldHandler(TaskCompletionSource started) : IOperationHandler<Request, Response>
+{
+    // Results and failures are fixed; the fault message copies request input, which the adapter must not return.
+    public async ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token)
+    {
+        switch (request.Id)
+        {
+            case 1: return OperationResult<Response>.Success(new("fixed", 1, "ok"));
+            case 2: return OperationResult<Response>.Failure(new OperationError("resource.conflict", "Fixed conflict."));
+            case 3: throw new InvalidOperationException("fault " + request.Tenant);
+            default:
+                started.TrySetResult();
+                await Task.Delay(Timeout.Infinite, token);
+                return OperationResult<Response>.Success(new("fixed", 4, "late"));
+        }
     }
 }
 
