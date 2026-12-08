@@ -216,10 +216,7 @@ public static class CliApplication
                 DemandPlainAncestors(stage);
                 fileSystem.WriteAllBytes(Path.Combine(stage, pair.Key), pair.Value);
             }
-            DemandPlainAncestors(parent);
-            DemandPlainAncestors(stage);
-            DemandAbsent(destination);
-            fileSystem.MoveDirectory(stage, destination);
+            Publish(fileSystem, parent, stage, destination);
             owned = false;
         }
         finally
@@ -229,6 +226,42 @@ public static class CliApplication
         Write(output, new { success = true, status = "passed", profile, name, output = destination, files = files.Keys.ToArray(), sourceInputs = inputs.Length });
         return 0;
     }
+
+    internal const int PublishAttempts = 10;
+
+    // Windows refuses to rename a directory while another process, such as real-time
+    // antivirus or the search indexer, briefly holds a file inside it open. Only those
+    // transient Win32 denials are retried, a bounded number of times; the publication
+    // preconditions are checked again before every attempt, so a retry never overwrites
+    // a destination that appeared meanwhile. Any other failure, and any failure on other
+    // operating systems (where the same HRESULT means a real EACCES/EPERM), is reported at
+    // once. Windows cannot tell an open handle from an ACL denial, so a persistent denial
+    // is reported after about 2.25 s of retries. As in the write phase, staging contents
+    // are not re-inventoried between attempts; only reparse ancestors are re-checked.
+    private static void Publish(IToolingFileSystem fileSystem, string parent, string stage, string destination)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            DemandPlainAncestors(parent);
+            DemandPlainAncestors(stage);
+            DemandAbsent(destination);
+            try
+            {
+                fileSystem.MoveDirectory(stage, destination);
+                return;
+            }
+            catch (Exception failure) when (attempt < PublishAttempts && IsTransientWindowsDenial(failure))
+            {
+                Thread.Sleep(50 * attempt);
+            }
+        }
+    }
+
+    // ERROR_ACCESS_DENIED (5) and ERROR_SHARING_VIOLATION (32) surfaced as HRESULTs.
+    private static bool IsTransientWindowsDenial(Exception failure) =>
+        OperatingSystem.IsWindows()
+        && failure is IOException or UnauthorizedAccessException
+        && failure.HResult is unchecked((int)0x80070005) or unchecked((int)0x80070020);
 
     // The command is a fixed call-site literal; the rejected profile is never echoed.
     private static string Profile(Dictionary<string, string> options, string command)
