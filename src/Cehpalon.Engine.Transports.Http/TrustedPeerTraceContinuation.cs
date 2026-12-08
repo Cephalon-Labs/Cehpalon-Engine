@@ -25,8 +25,9 @@ namespace Cehpalon.Engine.Transports.Http;
 /// <c>UseCertificateForwarding</c> or any middleware that sets a certificate from a header: a forwarded public
 /// certificate proves no private-key possession.</para>
 /// <para>The host owns the allowlist, the certificate chain and revocation policy, and the connection-age exposure
-/// described in ADR-0056. The allowlist predicate is evaluated on every request. If it throws, the request stays on
-/// the local root. Kestrel checks the chain only at the handshake. This type requests no certificate, so it never
+/// described in ADR-0056. The allowlist predicate is evaluated on every request that has a client certificate and a
+/// valid value. If it throws, the request stays on the local root and the fault is not reported, so a host that needs
+/// to notice a broken allowlist handles faults inside its predicate. Kestrel checks the chain only at the handshake. This type requests no certificate, so it never
 /// triggers renegotiation.</para>
 /// <para>It makes no qualification, overhead or production claim.</para>
 /// </remarks>
