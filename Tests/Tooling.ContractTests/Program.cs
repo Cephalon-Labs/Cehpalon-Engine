@@ -564,10 +564,12 @@ Check("publication-io-failure-cleans-owned-stage-without-publishing", () =>
 });
 
 // Win32 ERROR_ACCESS_DENIED and ERROR_SHARING_VIOLATION as surfaced by Directory.Move
-// when another process briefly holds a file inside the staging directory open.
+// when another process briefly holds a file inside the staging directory open. Only
+// Windows retries them; elsewhere the same HRESULT is a real EACCES/EPERM.
+const string FixedPathIo = """{"success":false,"code":"path.io","message":"The source, configuration or output path could not be safely read or written."}""";
 foreach (var (label, hresult) in new[] { ("access-denied", unchecked((int)0x80070005)), ("sharing-violation", unchecked((int)0x80070020)) })
 {
-    Check("transient-publication-" + label + "-is-retried-then-published", () =>
+    Check("transient-publication-" + label + "-is-retried-on-windows-only", () =>
     {
         var parent = Scope();
         var target = Path.Combine(parent, "output");
@@ -579,12 +581,22 @@ foreach (var (label, hresult) in new[] { ("access-denied", unchecked((int)0x8007
             physical.MoveDirectory(source, destination);
         });
         var result = Invoke(NewArguments(target), fileSystem);
-        Assert(result.Code == 0 && result.Error.Length == 0, "Transient publication denial was not retried: " + result.Error);
-        Assert(moves == 3, "Expected two denied attempts and one successful publication; got " + moves);
-        Assert(Directory.EnumerateFiles(target).Select(Path.GetFileName).Order(StringComparer.Ordinal).SequenceEqual(expectedFiles),
-            "Retried publication did not produce the exact scaffold.");
-        Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([target]), "Retried publication left staging residue.");
         Assert(!(result.Output + result.Error).Contains("SUPER_SECRET_IO_MESSAGE", StringComparison.Ordinal));
+        if (OperatingSystem.IsWindows())
+        {
+            Assert(result.Code == 0 && result.Error.Length == 0, "Transient publication denial was not retried: " + result.Error);
+            Assert(moves == 3, "Expected two denied attempts and one successful publication; got " + moves);
+            Assert(Directory.EnumerateFiles(target).Select(Path.GetFileName).Order(StringComparer.Ordinal).SequenceEqual(expectedFiles),
+                "Retried publication did not produce the exact scaffold.");
+            Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([target]), "Retried publication left staging residue.");
+        }
+        else
+        {
+            Assert(moves == 1, "Non-Windows publication denials must not be retried; got " + moves);
+            Assert(result.Code == 3 && result.Output.Length == 0 && result.Error == FixedPathIo + Environment.NewLine,
+                "Expected the fixed path.io stderr line without exception details.");
+            AssertNoPublish(parent, target);
+        }
     });
 }
 
@@ -600,11 +612,11 @@ Check("persistent-publication-denial-is-bounded-and-cleans-owned-stage", () =>
         throw new IOException("SUPER_SECRET_IO_MESSAGE", unchecked((int)0x80070005));
     });
     var result = Invoke(NewArguments(target), fileSystem);
-    Assert(moves > 1 && moves == CliApplication.PublishAttempts,
-        "Persistent denial must be retried a bounded number of times; got " + moves);
+    var expectedMoves = OperatingSystem.IsWindows() ? CliApplication.PublishAttempts : 1;
+    Assert(CliApplication.PublishAttempts > 1 && moves == expectedMoves,
+        $"Expected {expectedMoves} bounded publication attempts; got {moves}.");
     Assert(result.Code == 3 && result.Output.Length == 0);
-    Assert(result.Error == """{"success":false,"code":"path.io","message":"The source, configuration or output path could not be safely read or written."}""" + Environment.NewLine,
-        "Expected the fixed path.io stderr line without exception details.");
+    Assert(result.Error == FixedPathIo + Environment.NewLine, "Expected the fixed path.io stderr line without exception details.");
     AssertNoPublish(parent, target);
 });
 
@@ -625,9 +637,11 @@ Check("publication-retry-rechecks-destination-before-each-attempt", () =>
     Assert(moves == 1, "A destination created between attempts must stop the retry; got " + moves);
     Assert(result.Code == 3 && result.Output.Length == 0);
     using var error = JsonDocument.Parse(result.Error);
-    Assert(error.RootElement.GetProperty("code").GetString() == "path.exists", "Retry did not re-check destination absence.");
+    // Windows re-checks and reports the new destination; elsewhere the denial is not retried.
+    var expectedCode = OperatingSystem.IsWindows() ? "path.exists" : "path.io";
+    Assert(error.RootElement.GetProperty("code").GetString() == expectedCode, "Expected " + expectedCode + " after a denied attempt created the destination.");
     Assert(!result.Error.Contains("SUPER_SECRET_IO_MESSAGE", StringComparison.Ordinal));
-    Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([target]), "Owned staging was retained after the rechecked collision.");
+    Assert(Directory.EnumerateFileSystemEntries(parent).SequenceEqual([target]), "Owned staging was retained after the collision.");
     Assert(Directory.EnumerateFileSystemEntries(target).Count() == 1
         && File.ReadAllBytes(Path.Combine(target, "outsider.bin")).SequenceEqual(new byte[] { 7, 255, 13, 10, 0 }), "Outsider target was damaged.");
 });

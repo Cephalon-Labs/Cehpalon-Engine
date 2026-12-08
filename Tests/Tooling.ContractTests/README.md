@@ -63,17 +63,22 @@ flags or environment switches in the product.
 
 On Windows, renaming the staging directory fails with `ERROR_ACCESS_DENIED` or
 `ERROR_SHARING_VIOLATION` while another process, such as real-time antivirus or
-the search indexer, briefly holds a newly written file inside it open. The CLI
-retries only those two errors, at most `CliApplication.PublishAttempts` times
-with short increasing delays, and re-checks plain ancestors and destination
-absence before every attempt. Through the filesystem seam, two injected denials
-of each kind are followed by an exact nine-file publication with no staging
+the search indexer, briefly holds a newly written file inside it open. On Windows
+only, the CLI retries those two errors, at most `CliApplication.PublishAttempts`
+times with short increasing delays (about 2.25 s in total), and re-checks plain
+ancestors and destination absence before every attempt. Windows cannot tell such
+a handle from an ACL denial, so a persistent denial is reported only after the
+last attempt. Through the filesystem seam on Windows, two injected denials of
+each kind are followed by an exact nine-file publication with no staging
 residue; a persistent denial stops after exactly `PublishAttempts` attempts with
 the fixed `path.io` line and no target or staging residue; and a destination
 created by another writer during a denied attempt stops the retry with
-`path.exists`, preserving that writer's bytes. Other publication failures are
-still reported after one attempt. The retry is a local reliability measure, not
-a qualification of any antivirus or indexer configuration.
+`path.exists`, preserving that writer's bytes. On other operating systems the
+same HRESULT is a real permission error: each of these cases stops after one
+attempt with the fixed `path.io` line and the same residue guarantees. Other
+publication failures are reported after one attempt everywhere. The retry is a
+local reliability measure, not a qualification of any antivirus or indexer
+configuration.
 
 The separate Samples proof must restore, build and execute actual generated
 consumers; this suite is not a substitute for that compiler/runtime evidence.
