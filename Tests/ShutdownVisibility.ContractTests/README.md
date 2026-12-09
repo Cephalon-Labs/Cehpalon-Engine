@@ -62,7 +62,9 @@ occurs once in the check it targets.
 2. **Forced deadline.** The `DrainAsync` wait is canceled after 2 s, then every
    in-flight request is aborted.
    - Cooperative row: two HTTP units and one GraphQL field each yield exactly
-     one `canceled` or `fault` completion within 2 s of the abort. A 250 ms
+     one `canceled` completion within 2 s of the abort. The ADR also allows
+     `fault`; these handlers observe their own request token, so Core reports
+     `canceled`, and the fixed summary pins that. A 250 ms
      `OperationDeadline` row outside the budget yields one `canceled`
      completion and a 504. The summary must equal a fixed expected string.
    - Separate non-cooperative row: one HTTP unit that ignores cancellation is
@@ -78,7 +80,8 @@ occurs once in the check it targets.
      with a new dispatcher and budget, and its disposal is recorded.
    - This check dispatches in process without a transport, and it reads budget
      state by snapshot rather than gauges.
-4. **Failure isolation.** Items 1 to 3 run again with a completion callback and
+4. **Failure isolation.** Item 1, the cooperative row of item 2, and item 3 run
+   again with a completion callback and
    a measurement listener that both throw after recording. Each summary must
    equal its baseline row's summary.
 5. **Controls.** Each control is a broken fixture that must fail with its named
