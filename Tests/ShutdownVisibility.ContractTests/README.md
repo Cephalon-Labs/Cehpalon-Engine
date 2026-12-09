@@ -29,8 +29,9 @@ dotnet Tests/ShutdownVisibility.ContractTests/bin/Release/net11.0/ShutdownVisibi
 - The sink records the budget's active count when each completion is accepted,
   and the listener records it at each histogram point. Sink records are read only once
   every accepted record is published.
-- Each fixture records its completion and point counts when the host has
-  stopped, and the check fails if anything arrives after that.
+- Each check marks its completion and point counts once it has asserted them.
+  After the host stops, the fixture compares the counts again, and the check
+  fails if anything arrived in between.
 - Core publishes its dispatch histogram on the first registered dispatch, and
   dispatches that race that publication record no point, by design. The process
   therefore runs one unobserved dispatch before any check. Without it, the first
@@ -39,8 +40,8 @@ dotnet Tests/ShutdownVisibility.ContractTests/bin/Release/net11.0/ShutdownVisibi
 
 ## Checks
 
-Every gate assertion has a unique marker, and each control names the marker its
-broken fixture must trip.
+Each control names the marker its broken fixture must trip, and that marker
+occurs once in the check it targets.
 
 1. **Graceful drain.** Six units are held in handler cleanup: three HTTP
    requests (success, failure and fault), two fields of one GraphQL document,
@@ -53,8 +54,8 @@ broken fixture must trip.
    - A new HTTP request and GraphQL field are rejected with the generic capacity
      error and add nothing.
    - Every completion and every histogram point arrives while the budget still
-     holds at least one admission (`slot-held`). So each one precedes its own
-     unit's release, and therefore precedes the `DrainAsync` task's completion.
+     holds at least one admission (`slot-held`). So each one precedes the
+     `DrainAsync` task's completion.
    - After the drain there are exactly 6 completions and 6 points with the same
      outcome multiset, and the gauges read active 0 and closed 1.
    - The response values form a summary that must equal a fixed expected string.
@@ -63,7 +64,7 @@ broken fixture must trip.
    - Cooperative row: two HTTP units and one GraphQL field each yield exactly
      one `canceled` or `fault` completion within 2 s of the abort. A 250 ms
      `OperationDeadline` row outside the budget yields one `canceled`
-     completion and a 504.
+     completion and a 504. The summary must equal a fixed expected string.
    - Separate non-cooperative row: one HTTP unit that ignores cancellation is
      released 10 s after the abort. It must complete exactly once. Its delay
      is reported as a note and does not fail the check.
@@ -88,6 +89,7 @@ broken fixture must trip.
    - counting without awaiting the drain (`count-at-drain`);
    - skipping the abort (`abort-window`);
    - a duplicated non-cooperative completion (`noncooperative-once`);
+   - counting before the last completion arrives (`late-completion`);
    - starting the lifecycle listener after the faulting activation (`lifecycle`);
    - a bridge that lets an observer failure change the transport result
      (`isolation`).
