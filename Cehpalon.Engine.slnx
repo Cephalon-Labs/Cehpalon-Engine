@@ -32,6 +32,7 @@
     <Project Path="Tests/Identity.ContractTests/Identity.ContractTests.csproj" />
     <Project Path="Tests/Tenancy.ContractTests/Tenancy.ContractTests.csproj" />
     <Project Path="Tests/Telemetry.ContractTests/Telemetry.ContractTests.csproj" />
+    <Project Path="Tests/ShutdownVisibility.ContractTests/ShutdownVisibility.ContractTests.csproj" />
     <Project Path="Tests/Http.ContractTests/Http.ContractTests.csproj" />
     <Project Path="Tests/GraphQL.ContractTests/GraphQL.ContractTests.csproj" />
     <Project Path="Tests/Tooling.ContractTests/Tooling.ContractTests.csproj" />
