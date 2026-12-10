@@ -16,6 +16,22 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 // This process runs nothing else and every check is serialized, so the process-wide Core and Composition
 // histograms count only the current check's work. Each control names the one marker its broken fixture must
 // trip, and that marker occurs once in the check it targets.
+const string coldProbe = "--cold-dispatch-histogram";
+const string coldControl = "--cold-dispatch-histogram-no-overlap";
+if (args is [coldProbe or coldControl])
+{
+    try
+    {
+        Console.WriteLine(await LaneS.ColdHistogramAsync(forceOverlap: args[0] == coldProbe));
+        return 0;
+    }
+    catch (LaneSFailure failure) when (failure.Marker == LaneS.ColdOverlapMarker)
+    {
+        Console.Error.WriteLine(failure.Message);
+        return 2;
+    }
+}
+
 var checks = new List<object>();
 var failed = 0;
 async Task Check(string name, Func<Task<string?>> action)
@@ -40,7 +56,42 @@ async Task Control(string name, string marker, Func<Task> broken) => await Check
 
 // Core publishes its process-wide dispatch histogram on the first registered dispatch, and dispatches that race
 // that publication record no point by design. One unobserved dispatch before any listener exists publishes it,
-// so every check below starts with the instrument in place. The report lists this as not covered.
+// so the existing Lane S rows start with the instrument in place. Cold checks run in separate processes.
+await Check("cold-http-dispatch-observes-first-publication-overlap", () => RunColdChildAsync(coldProbe, 0));
+await Check("control-cold-http-without-overlap-fails-overlap-assertion", () => RunColdChildAsync(coldControl, 2));
+
+async Task<string?> RunColdChildAsync(string argument, int expectedExit)
+{
+    var launcher = Environment.ProcessPath ?? throw new InvalidOperationException("Missing test launcher path.");
+    var start = new ProcessStartInfo(launcher) { RedirectStandardOutput = true, RedirectStandardError = true };
+    if (string.Equals(Path.GetFileNameWithoutExtension(launcher), "dotnet", StringComparison.OrdinalIgnoreCase))
+        start.ArgumentList.Add(typeof(LaneS).Assembly.Location);
+    start.ArgumentList.Add(argument);
+    using var child = Process.Start(start) ?? throw new InvalidOperationException("Could not start the cold HTTP probe.");
+    var stdout = child.StandardOutput.ReadToEndAsync();
+    var stderr = child.StandardError.ReadToEndAsync();
+    try
+    {
+        await child.WaitForExitAsync().WaitAsync(LaneS.Watchdog + LaneS.Watchdog);
+    }
+    finally
+    {
+        if (!child.HasExited)
+        {
+            child.Kill(entireProcessTree: true);
+            await child.WaitForExitAsync().WaitAsync(LaneS.Watchdog);
+        }
+    }
+
+    var error = (await stderr).Trim();
+    LaneS.Require(child.ExitCode == expectedExit, "cold-child-exit",
+        $"Expected exit {expectedExit}; got {child.ExitCode}. {error}");
+    if (expectedExit == 0) return (await stdout).Trim();
+    LaneS.Require(error.StartsWith($"[{LaneS.ColdOverlapMarker}] ", StringComparison.Ordinal),
+        "cold-child-control", $"Unexpected child error: {error}");
+    return "failed as expected: " + error;
+}
+
 await LaneS.PublishDispatchHistogramAsync();
 
 string? drainBaseline = null, forcedBaseline = null, recoveryBaseline = null;
@@ -95,10 +146,10 @@ await Control("control-observer-failure-that-changes-results-fails-isolation", "
 
 var report = new
 {
-    scope = "Experimental ADR-0057 Lane S loopback fixtures; visibility only, no export, durability, timing budget or production proof",
+    scope = "Experimental ADR-0057 Lane S and separate cold HTTP loopback fixtures; visibility only, no export, durability, timing budget or production proof",
     notCovered = new[]
     {
-        "Dispatches that race Core's first, lazy publication of the dispatch histogram record no point; a warm-up dispatch masks this here (open Core finding).",
+        "Cold dispatch histogram publication is exercised over HTTP only. The drain rows use a primed instrument.",
         "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
         "Recovery dispatches in process without a transport and reads budget state by snapshot, not by gauges.",
         "Drain is not wired to host shutdown; the fixture calls DrainAsync itself."
@@ -154,6 +205,92 @@ static class LaneS
         var result = await new OperationDispatcher(registry)
             .DispatchAsync<Request, Response>(LaneSFixture.WorkId, new("A", 0), new OperationContext("lane-s-warmup"));
         Require(result.IsSuccess, "fixture", "The warm-up dispatch must succeed.");
+    }
+
+    public const string ColdOverlapMarker = "cold-overlap";
+
+    public static async Task<string> ColdHistogramAsync(bool forceOverlap)
+    {
+        using var release = new ManualResetEventSlim();
+        var publishing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listener = new MeterListener();
+        var publications = 0;
+        var publicationTimedOut = 0;
+        listener.InstrumentPublished = (instrument, _) =>
+        {
+            if (instrument is not Histogram<double> || instrument.Name != MetricProbe.DispatchDuration
+                || instrument.Meter.Name != "Cehpalon.Engine.Core")
+                return;
+
+            Interlocked.Increment(ref publications);
+            publishing.TrySetResult();
+            if (!release.Wait(Watchdog))
+                Volatile.Write(ref publicationTimedOut, 1);
+        };
+
+        var fixture = await LaneSFixture.StartAsync(new(2, false, 3, true));
+        var overlapObserved = false;
+        await using (fixture)
+        {
+            listener.Start();
+            Require(Volatile.Read(ref publications) == 0, "cold-start", "Dispatch histogram existed before the first request.");
+            RequireCounts(0, 0);
+
+            var owner = Task.Run(() => fixture.PostHttpAsync("/work", 10));
+            try
+            {
+                await publishing.Task.WaitAsync(Watchdog);
+                if (forceOverlap)
+                {
+                    var overlap = await Task.Run(() => fixture.PostHttpAsync("/work", 20)).WaitAsync(Watchdog);
+                    RequireResponse(overlap, 20);
+                    overlapObserved = !owner.IsCompleted && !release.IsSet
+                        && Volatile.Read(ref publicationTimedOut) == 0
+                        && fixture.Budget.GetSnapshot().ActiveOperations == 1;
+                    RequireCounts(1, 0);
+                }
+            }
+            finally
+            {
+                release.Set();
+                await owner.WaitAsync(Watchdog);
+            }
+
+            RequireResponse(await owner, 10);
+            Require(Volatile.Read(ref publications) == 1 && Volatile.Read(ref publicationTimedOut) == 0,
+                "cold-publication", "Expected one publication released by the fixture.");
+            RequireCounts(forceOverlap ? 2 : 1, 1);
+            if (overlapObserved)
+            {
+                RequireResponse(await fixture.PostHttpAsync("/work", 30).WaitAsync(Watchdog), 30);
+                RequireCounts(3, 2);
+            }
+            fixture.MarkCounted();
+
+            void RequireCounts(int completions, int points)
+            {
+                var records = fixture.Sink.Records();
+                Require(fixture.Sink.Accepted == completions && records.Count == completions
+                    && fixture.Sink.Drops == 0 && fixture.Sink.Nulls == 0
+                    && records.All(record => record.Outcome == "success")
+                    && fixture.Metrics.DispatchCount == points
+                    && fixture.Metrics.DispatchOutcomes.All(outcome => outcome == "success"),
+                    "cold-counts", $"Expected {completions} completions and {points} points; got " +
+                    $"{fixture.Sink.Accepted} completions and {fixture.Metrics.DispatchCount} points.");
+                RequireRecords(records);
+            }
+
+        }
+        fixture.RequireNothingAfterCounting();
+        Require(overlapObserved, ColdOverlapMarker, "The second HTTP response did not complete while publication was held.");
+        return "completions/points: before=0/0; overlap=1/0; owner released=2/1; subsequent=3/2";
+
+        static void RequireResponse((int Status, string Body) response, int id)
+        {
+            Require(response.Status == 200, "cold-response", $"Expected HTTP 200 for {id}; got {response.Status}.");
+            Require(JsonSerializer.Deserialize<Response>(response.Body, JsonSerializerOptions.Web) == new Response("A", id, "ok"),
+                "cold-response", $"Unexpected body for request {id}: {response.Body}");
+        }
     }
 
     public static void Require(bool condition, string marker, string message)
