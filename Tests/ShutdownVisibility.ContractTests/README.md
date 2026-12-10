@@ -32,11 +32,21 @@ dotnet Tests/ShutdownVisibility.ContractTests/bin/Release/net11.0/ShutdownVisibi
 - Each check marks its completion and point counts once it has asserted them.
   After the host stops, the fixture compares the counts again, and the check
   fails if anything arrived in between.
-- Core publishes its dispatch histogram on the first registered dispatch, and
-  dispatches that race that publication record no point, by design. The process
-  therefore runs one unobserved dispatch before any check. Without it, the first
-  check saw 4 or 5 histogram points for 6 completions. The JSON report lists this
-  under `notCovered`.
+- The drain and recovery rows start after one unobserved dispatch publishes
+  the Core dispatch histogram in the parent process.
+
+## Cold-start HTTP publication
+
+A fresh child starts the same loopback HTTP adapter, dispatcher and budget with
+no initial dispatch. Its listener holds publication of the exact Core dispatch
+histogram. A second registered request must return its expected body while the
+owner is still held, with one successful completion and zero histogram points.
+After release the owner's body and counts must match (two completions, one
+point). A third registered request brings the totals to three completions and
+two points. The child checks cleanup before emitting its result. A second fresh
+child omits the overlapping request and must fail at `cold-overlap` after
+cleanup. These checks characterize the cold HTTP path separately from the
+primed drain rows.
 
 ## Checks
 
