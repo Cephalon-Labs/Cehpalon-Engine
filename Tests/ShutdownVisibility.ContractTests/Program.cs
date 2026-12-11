@@ -143,6 +143,10 @@ await Control("control-counting-before-the-last-completion-fails-teardown-check"
     LaneS.NonCooperativeAsync(TimeSpan.Zero, duplicateCallback: false, countEarly: true));
 await Control("control-late-lifecycle-listener-fails-recovery", "lifecycle", () =>
     LaneS.RecoveryAsync(new(LateListener: true)));
+await Check("recovery-over-http-stops-the-transport-on-rollback-and-serves-again-after-reactivation", async () =>
+    await TransportRecovery.RecoveryOverHttpAsync(new()));
+await Control("control-rollback-that-leaves-the-host-serving-fails-transport-rollback", "transport-rollback", () =>
+    TransportRecovery.RecoveryOverHttpAsync(new(LeakHostOnRollback: true)));
 await Check("host-stop-recipe-closes-admission-and-admits-nothing-new-while-an-http-unit-finishes", async () =>
     await HostStop.AdmissionClosesAtStoppingAsync(HostDrain.Awaited));
 await Check("host-stop-recipe-returns-only-after-an-admitted-worker-unit-is-visible", async () =>
@@ -172,7 +176,7 @@ var report = new
     {
         "Cold dispatch histogram publication is exercised over HTTP and single-field GraphQL documents only, not multi-field documents or other transports. The drain rows use a primed instrument.",
         "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
-        "Recovery dispatches in process without a transport and reads budget state by snapshot, not by gauges.",
+        "The lifecycle recovery row dispatches in process; the HTTP recovery row covers one loopback HTTP entry module only (no GraphQL, Worker or other transport). Both read budget state by snapshot, not by gauges.",
         "Host-stop drain is shown for the README recipe on a loopback WebApplication only; other hosts, Worker and GraphQL during stop are not covered.",
         "The Lane S drain rows still call DrainAsync directly."
     },
@@ -1054,6 +1058,11 @@ sealed class DispatchModule : IAsyncDisposable
 
     public ValueTask<OperationResult<Response>> DispatchAsync() =>
         Budget.DispatchAsync<Request, Response>(dispatcher, LaneSFixture.WorkId, new("A", 0), new OperationContext("lane-s"));
+
+    /// <summary>Dispatch through this module's budget, as a transport bridge would.</summary>
+    public ValueTask<OperationResult<TResponse>> DispatchAsync<TRequest, TResponse>(string operationId, TRequest request,
+        OperationContext context, CancellationToken cancellationToken) =>
+        Budget.DispatchAsync<TRequest, TResponse>(dispatcher, operationId, request, context, cancellationToken);
 
     public async ValueTask DisposeAsync() => await Budget.DrainAsync();
 

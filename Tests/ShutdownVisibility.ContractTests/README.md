@@ -123,6 +123,15 @@ occurs once in the check it targets.
      with a new dispatcher and budget, and its disposal is recorded.
    - This check dispatches in process without a transport, and it reads budget
      state by snapshot rather than gauges.
+   - **Over HTTP** (`TransportRecovery.cs`): the same plan, but its middle
+     module is a loopback HTTP host serving the first module's budget and
+     dispatcher, and it serves one request during activation. Rollback stops
+     that host before the core budget drains. A request to the stopped host
+     gets no response and adds no completion or point. A fresh activation
+     starts a new host that serves again. After lease disposal that host gives
+     no response either and its budget is closed. In all, 3 served requests
+     leave exactly 3 success completions and 3 histogram points. Budget state
+     is read by snapshot.
 4. **Failure isolation.** Item 1, the cooperative row of item 2, and item 3 run
    again with a completion callback and
    a measurement listener that both throw after recording. Each summary must
@@ -141,6 +150,8 @@ occurs once in the check it targets.
      (`isolation`);
    - a host without the recipe (`stop-closed`);
    - concurrent service stop (`server-first`);
+   - a rollback that leaves the first HTTP host serving (`transport-rollback`;
+     the leaked host answers with a 503 from the closed budget);
    - a recipe that skips the drain wait (`drain-before-stop`);
    - a recipe that awaits the drain without the shutdown token
      (`timeout-stop`, after a 10 s bound).
