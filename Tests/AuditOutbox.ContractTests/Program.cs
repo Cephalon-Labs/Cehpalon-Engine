@@ -125,6 +125,8 @@ await Check("relay cancellation and replay preserve another tenant with the same
     RelayTenantOverlapCheck.RunCancellationAndReplay((tenant, id, title) => Row(tenant, id, title)));
 await Check("relay isolates a tenant sink fault after storage from another tenant acknowledgement", () =>
     RelayTenantOverlapCheck.RunSinkFaultIsolation((tenant, id, title) => Row(tenant, id, title)));
+await Check("relay retries an uncertain sink delivery without duplicating the record or touching another tenant", () =>
+    RelayTenantOverlapCheck.RunSinkFaultRecovery((tenant, id, title) => Row(tenant, id, title)));
 await BoundedDrainChecks.Run(Check);
 await TotalDrainBudgetChecks.Run(Check);
 Directory.CreateDirectory(Path.GetDirectoryName(output)!);await File.WriteAllTextAsync(output,JsonSerializer.Serialize(new{passed,failed,checks,scope="Portable trusted-provider transaction/outbox lifecycle and explicit checked at-least-once relay contracts; no durable provider, physical crash, backend exactly-once or production qualification."},new JsonSerializerOptions{WriteIndented=true}));Console.WriteLine($"Audit outbox contracts: {passed}/{passed+failed}");return failed==0?0:1;
