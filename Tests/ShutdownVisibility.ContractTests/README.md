@@ -35,7 +35,7 @@ dotnet Tests/ShutdownVisibility.ContractTests/bin/Release/net11.0/ShutdownVisibi
 - The drain and recovery rows start after one unobserved dispatch publishes
   the Core dispatch histogram in the parent process.
 
-## Cold-start HTTP publication
+## Cold-start HTTP and GraphQL publication
 
 A fresh child starts the same loopback HTTP adapter, dispatcher and budget with
 no initial dispatch. Its listener holds publication of the exact Core dispatch
@@ -45,8 +45,10 @@ After release the owner's body and counts must match (two completions, one
 point). A third registered request brings the totals to three completions and
 two points. The child checks cleanup before emitting its result. A second fresh
 child omits the overlapping request and must fail at `cold-overlap` after
-cleanup. These checks characterize the cold HTTP path separately from the
-primed drain rows.
+cleanup. A second pair of fresh children repeats the probe and its control with
+single-field GraphQL documents over the same host, dispatcher and budget, and
+must give the same counts. These checks characterize the cold HTTP and GraphQL
+paths separately from the primed drain rows.
 
 ## Host-stop recipe
 

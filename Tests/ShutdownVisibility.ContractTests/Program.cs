@@ -5,6 +5,7 @@ using System.Net;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Cehpalon.Engine.Composition;
 using Cehpalon.Engine.Core;
 using Cehpalon.Engine.Transports.GraphQL;
@@ -18,11 +19,14 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 // trip, and that marker occurs once in the check it targets.
 const string coldProbe = "--cold-dispatch-histogram";
 const string coldControl = "--cold-dispatch-histogram-no-overlap";
-if (args is [coldProbe or coldControl])
+const string coldGraphQLProbe = "--cold-dispatch-histogram-graphql";
+const string coldGraphQLControl = "--cold-dispatch-histogram-graphql-no-overlap";
+if (args is [coldProbe or coldControl or coldGraphQLProbe or coldGraphQLControl])
 {
     try
     {
-        Console.WriteLine(await LaneS.ColdHistogramAsync(forceOverlap: args[0] == coldProbe));
+        Console.WriteLine(await LaneS.ColdHistogramAsync(forceOverlap: args[0] is coldProbe or coldGraphQLProbe,
+            graphQL: args[0] is coldGraphQLProbe or coldGraphQLControl));
         return 0;
     }
     catch (LaneSFailure failure) when (failure.Marker == LaneS.ColdOverlapMarker)
@@ -59,6 +63,8 @@ async Task Control(string name, string marker, Func<Task> broken) => await Check
 // so the existing Lane S rows start with the instrument in place. Cold checks run in separate processes.
 await Check("cold-http-dispatch-observes-first-publication-overlap", () => RunColdChildAsync(coldProbe, 0));
 await Check("control-cold-http-without-overlap-fails-overlap-assertion", () => RunColdChildAsync(coldControl, 2));
+await Check("cold-graphql-field-observes-first-publication-overlap", () => RunColdChildAsync(coldGraphQLProbe, 0));
+await Check("control-cold-graphql-without-overlap-fails-overlap-assertion", () => RunColdChildAsync(coldGraphQLControl, 2));
 
 async Task<string?> RunColdChildAsync(string argument, int expectedExit)
 {
@@ -67,7 +73,7 @@ async Task<string?> RunColdChildAsync(string argument, int expectedExit)
     if (string.Equals(Path.GetFileNameWithoutExtension(launcher), "dotnet", StringComparison.OrdinalIgnoreCase))
         start.ArgumentList.Add(typeof(LaneS).Assembly.Location);
     start.ArgumentList.Add(argument);
-    using var child = Process.Start(start) ?? throw new InvalidOperationException("Could not start the cold HTTP probe.");
+    using var child = Process.Start(start) ?? throw new InvalidOperationException("Could not start the cold probe.");
     var stdout = child.StandardOutput.ReadToEndAsync();
     var stderr = child.StandardError.ReadToEndAsync();
     try
@@ -161,10 +167,10 @@ await Control("control-observer-failure-that-changes-results-fails-isolation", "
 
 var report = new
 {
-    scope = "Experimental ADR-0057 Lane S, cold HTTP and host-stop recipe loopback fixtures; visibility only, no export, durability, timing budget or production proof",
+    scope = "Experimental ADR-0057 Lane S, cold HTTP and GraphQL, and host-stop recipe loopback fixtures; visibility only, no export, durability, timing budget or production proof",
     notCovered = new[]
     {
-        "Cold dispatch histogram publication is exercised over HTTP only. The drain rows use a primed instrument.",
+        "Cold dispatch histogram publication is exercised over HTTP and single-field GraphQL documents only, not multi-field documents or other transports. The drain rows use a primed instrument.",
         "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
         "Recovery dispatches in process without a transport and reads budget state by snapshot, not by gauges.",
         "Host-stop drain is shown for the README recipe on a loopback WebApplication only; other hosts, Worker and GraphQL during stop are not covered.",
@@ -225,8 +231,10 @@ static class LaneS
 
     public const string ColdOverlapMarker = "cold-overlap";
 
-    public static async Task<string> ColdHistogramAsync(bool forceOverlap)
+    public static async Task<string> ColdHistogramAsync(bool forceOverlap, bool graphQL = false)
     {
+        // Each request is one HTTP request or one single-field GraphQL document; both dispatch one Core unit.
+        var transport = graphQL ? "GraphQL field" : "HTTP request";
         using var release = new ManualResetEventSlim();
         var publishing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var listener = new MeterListener();
@@ -249,16 +257,16 @@ static class LaneS
         await using (fixture)
         {
             listener.Start();
-            Require(Volatile.Read(ref publications) == 0, "cold-start", "Dispatch histogram existed before the first request.");
+            Require(Volatile.Read(ref publications) == 0, "cold-start", $"Dispatch histogram existed before the first {transport}.");
             RequireCounts(0, 0);
 
-            var owner = Task.Run(() => fixture.PostHttpAsync("/work", 10));
+            var owner = Task.Run(() => SendAsync(10));
             try
             {
                 await publishing.Task.WaitAsync(Watchdog);
                 if (forceOverlap)
                 {
-                    var overlap = await Task.Run(() => fixture.PostHttpAsync("/work", 20)).WaitAsync(Watchdog);
+                    var overlap = await Task.Run(() => SendAsync(20)).WaitAsync(Watchdog);
                     RequireResponse(overlap, 20);
                     overlapObserved = !owner.IsCompleted && !release.IsSet
                         && Volatile.Read(ref publicationTimedOut) == 0
@@ -278,7 +286,7 @@ static class LaneS
             RequireCounts(forceOverlap ? 2 : 1, 1);
             if (overlapObserved)
             {
-                RequireResponse(await fixture.PostHttpAsync("/work", 30).WaitAsync(Watchdog), 30);
+                RequireResponse(await SendAsync(30).WaitAsync(Watchdog), 30);
                 RequireCounts(3, 2);
             }
             fixture.MarkCounted();
@@ -298,14 +306,22 @@ static class LaneS
 
         }
         fixture.RequireNothingAfterCounting();
-        Require(overlapObserved, ColdOverlapMarker, "The second HTTP response did not complete while publication was held.");
-        return "completions/points: before=0/0; overlap=1/0; owner released=2/1; subsequent=3/2";
+        Require(overlapObserved, ColdOverlapMarker, $"The second {transport} did not complete while publication was held.");
+        return $"{transport} completions/points: before=0/0; overlap=1/0; owner released=2/1; subsequent=3/2";
 
-        static void RequireResponse((int Status, string Body) response, int id)
+        Task<(int Status, string Body)> SendAsync(int id) =>
+            graphQL ? fixture.PostGraphQLAsync(("w", id)) : fixture.PostHttpAsync("/work", id);
+
+        void RequireResponse((int Status, string Body) response, int id)
         {
-            Require(response.Status == 200, "cold-response", $"Expected HTTP 200 for {id}; got {response.Status}.");
-            Require(JsonSerializer.Deserialize<Response>(response.Body, JsonSerializerOptions.Web) == new Response("A", id, "ok"),
-                "cold-response", $"Unexpected body for request {id}: {response.Body}");
+            Require(response.Status == 200, "cold-response", $"Expected HTTP 200 for {transport} {id}; got {response.Status}.");
+            var expected = graphQL
+                ? "{\"data\":{\"w\":{\"id\":" + id + ",\"label\":\"ok\"}}}"
+                : null;
+            Require(graphQL
+                    ? JsonNode.DeepEquals(JsonNode.Parse(response.Body), JsonNode.Parse(expected!))
+                    : JsonSerializer.Deserialize<Response>(response.Body, JsonSerializerOptions.Web) == new Response("A", id, "ok"),
+                "cold-response", $"Unexpected body for {transport} {id}: {response.Body}");
         }
     }
 
