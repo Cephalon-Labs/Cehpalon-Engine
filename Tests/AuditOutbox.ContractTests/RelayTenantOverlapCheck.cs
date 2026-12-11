@@ -207,6 +207,88 @@ static class RelayTenantOverlapCheck
             "B must acknowledge and release its original fence, leaving only the two original payloads.");
     }
 
+    public static async Task RunSinkFaultIsolation(Func<TenantId, Guid, string, TenantChangeAuditRecord> row)
+    {
+        TenantId a = new("A"), b = new("B");
+        var receipt = Guid.NewGuid();
+        var rowA = row(a, receipt, "tenant A payload");
+        var rowB = row(b, receipt, "tenant B payload");
+        var fixtureA = new Fixture();
+        var fixtureB = new Fixture();
+        var sinkFailure = new InvalidOperationException("Sink failed after storing tenant A's record.");
+        var ports = new Ports(fixtureA.Clock, rowA, rowB, pauseB: true, faultAfterStoreA: sinkFailure);
+        var relay = TenantChangeAuditOutboxRelay.Activate(true, () => ports, () => ports,
+            timeProvider: fixtureA.Clock)!;
+        var payloadA = JsonSerializer.Serialize(rowA);
+        var payloadB = JsonSerializer.Serialize(rowB);
+
+        var drainB = fixtureB.Run(async context =>
+        {
+            Require(context.Tenant.Equals(b), "Dispatcher must admit tenant B.");
+            Require(await relay.RelayAsync(context) == 1, "B must acknowledge exactly one row.");
+        }, "outbox.relay", tenant: b.Value);
+        var drainA = Task.CompletedTask;
+        Call[] expected = [];
+
+        try
+        {
+            if (await Task.WhenAny(ports.BAtAck.Task, drainB).WaitAsync(Timeout) == drainB)
+                await drainB;
+            Require(ports.BAtAck.Task.IsCompletedSuccessfully && !drainB.IsCompleted,
+                "B must stop inside acknowledgement before A starts.");
+            var paused = ports.Snapshot();
+            var fenceB = paused.Fences.Single();
+            var leaseB = fenceB.Value;
+            Call[] beforeFault = [new("claim", b, leaseB, receipt), new("append", b, leaseB, receipt),
+                new("ack-attempt", b, leaseB, receipt)];
+            Require(fenceB.Key.Equals(b) && paused.Calls.SequenceEqual(beforeFault) &&
+                paused.Pending.SequenceEqual([rowA, rowB]) && paused.Delivered.SequenceEqual([payloadB]),
+                "B must retain its pending row, live fence and stored payload while paused.");
+
+            drainA = fixtureA.Run(async context =>
+            {
+                Require(context.Tenant.Equals(a), "Dispatcher must admit tenant A.");
+                try
+                {
+                    await relay.RelayAsync(context);
+                    throw new InvalidOperationException("A's sink must fail after storing its payload.");
+                }
+                catch (TenantChangeAuditOutboxRelayException error)
+                {
+                    Require(ReferenceEquals(error.PrimaryFailure, sinkFailure) && error.AcknowledgedCount == 0 &&
+                        error.MayHaveDelivered && error.ReleaseFailure is null,
+                        "A must report the original sink failure, possible delivery and successful cleanup.");
+                }
+            }, "outbox.relay", tenant: a.Value);
+            await drainA.WaitAsync(Timeout);
+            Require(!drainB.IsCompleted && !ports.ResumeB.Task.IsCompleted,
+                "B must remain paused through A's failure and cleanup.");
+
+            var faulted = ports.Snapshot();
+            var leaseA = faulted.Calls.Single(call => call.Operation == "claim" && call.Tenant.Equals(a)).Fence;
+            Call[] afterFault = [.. beforeFault, new("claim", a, leaseA, receipt),
+                new("append", a, leaseA, receipt), new("release", a, leaseA, receipt)];
+            Require(leaseA != leaseB && faulted.Calls.SequenceEqual(afterFault) &&
+                faulted.Pending.SequenceEqual([rowA, rowB]) && faulted.Fences.SequenceEqual([fenceB]) &&
+                faulted.Delivered.SequenceEqual([payloadB, payloadA]),
+                "A must store its payload once and release only its own fence without attempting acknowledgement.");
+
+            expected = [.. afterFault, new("ack", b, leaseB, receipt), new("release", b, leaseB, receipt)];
+        }
+        finally
+        {
+            ports.ResumeA.TrySetResult();
+            ports.ResumeReplay.TrySetResult();
+            ports.ResumeB.TrySetResult();
+            await Task.WhenAll(drainA, drainB).WaitAsync(Timeout);
+        }
+
+        var completed = ports.Snapshot();
+        Require(completed.Calls.SequenceEqual(expected) && completed.Pending.SequenceEqual([rowA]) &&
+            completed.Fences.Length == 0 && completed.Delivered.SequenceEqual([payloadB, payloadA]),
+            "B must acknowledge and release its original fence while A remains pending and both payloads remain stored.");
+    }
+
     private static void Require(bool condition, string message)
     {
         if (!condition)
@@ -215,7 +297,8 @@ static class RelayTenantOverlapCheck
 
     private sealed record Call(string Operation, TenantId Tenant, Guid Fence, Guid Receipt);
 
-    private sealed class Ports(Clock clock, TenantChangeAuditRecord rowA, TenantChangeAuditRecord rowB, bool pauseB = false)
+    private sealed class Ports(Clock clock, TenantChangeAuditRecord rowA, TenantChangeAuditRecord rowB,
+        bool pauseB = false, Exception? faultAfterStoreA = null)
         : ITenantChangeAuditOutboxSource, ITenantChangeAuditIdempotentSink
     {
         private readonly object gate = new();
@@ -265,6 +348,8 @@ static class RelayTenantOverlapCheck
                 var payload = JsonSerializer.Serialize(record);
                 if (!delivered.TryAdd((tenant, receipt), payload))
                     Require(delivered[(tenant, receipt)] == payload, "Conflicting payload for a tenant receipt.");
+                if (faultAfterStoreA is not null && tenant.Equals(rowA.Receipt.Tenant))
+                    return ValueTask.FromException(faultAfterStoreA);
             }
             return ValueTask.CompletedTask;
         }
