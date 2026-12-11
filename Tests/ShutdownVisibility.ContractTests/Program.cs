@@ -137,6 +137,19 @@ await Control("control-counting-before-the-last-completion-fails-teardown-check"
     LaneS.NonCooperativeAsync(TimeSpan.Zero, duplicateCallback: false, countEarly: true));
 await Control("control-late-lifecycle-listener-fails-recovery", "lifecycle", () =>
     LaneS.RecoveryAsync(new(LateListener: true)));
+await Check("host-stop-recipe-closes-admission-and-admits-nothing-new-while-an-http-unit-finishes", async () =>
+    await HostStop.AdmissionClosesAtStoppingAsync(HostDrain.Awaited));
+await Check("host-stop-recipe-returns-only-after-an-admitted-worker-unit-is-visible", async () =>
+    await HostStop.StopAwaitsAdmittedWorkerUnitAsync(HostDrain.Awaited));
+await Check("host-shutdown-timeout-ends-the-recipe-wait-without-faulting-stop-and-the-unit-completes-once", async () =>
+    await HostStop.ShutdownTimeoutEndsWaitAsync(TimeSpan.FromSeconds(1), HostDrain.Awaited));
+await Control("control-host-without-the-recipe-fails-stop-admission", "stop-closed", () =>
+    HostStop.AdmissionClosesAtStoppingAsync(HostDrain.None));
+await Control("control-recipe-that-skips-the-drain-wait-fails-stop-ordering", "drain-before-stop", () =>
+    HostStop.StopAwaitsAdmittedWorkerUnitAsync(HostDrain.NotAwaited));
+await Control("control-recipe-that-ignores-the-shutdown-token-fails-timeout-stop", "timeout-stop", () =>
+    HostStop.ShutdownTimeoutEndsWaitAsync(TimeSpan.FromSeconds(1), HostDrain.Unbounded));
+
 await Control("control-observer-failure-that-changes-results-fails-isolation", "isolation", async () =>
 {
     LaneS.Require(drainBaseline is not null, "isolation-baseline", "The drain baseline must pass first.");
@@ -146,13 +159,14 @@ await Control("control-observer-failure-that-changes-results-fails-isolation", "
 
 var report = new
 {
-    scope = "Experimental ADR-0057 Lane S and separate cold HTTP loopback fixtures; visibility only, no export, durability, timing budget or production proof",
+    scope = "Experimental ADR-0057 Lane S, cold HTTP and host-stop recipe loopback fixtures; visibility only, no export, durability, timing budget or production proof",
     notCovered = new[]
     {
         "Cold dispatch histogram publication is exercised over HTTP only. The drain rows use a primed instrument.",
         "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
         "Recovery dispatches in process without a transport and reads budget state by snapshot, not by gauges.",
-        "Drain is not wired to host shutdown; the fixture calls DrainAsync itself."
+        "Host-stop drain is shown for the README recipe on a loopback WebApplication only; other hosts, Worker and GraphQL during stop are not covered.",
+        "The Lane S drain rows still call DrainAsync directly."
     },
     passed = checks.Count - failed,
     failed,
@@ -625,7 +639,8 @@ static class LaneS
 
 sealed record FixtureOptions(
     int Capacity, bool HoldCleanup, int SinkCapacity, bool WithCallback, bool DeferCallback = false,
-    bool DuplicateCallback = false, bool CallbackThrows = false, bool ListenerThrows = false, bool BreakIsolation = false);
+    bool DuplicateCallback = false, bool CallbackThrows = false, bool ListenerThrows = false, bool BreakIsolation = false,
+    HostDrain HostDrain = HostDrain.None, TimeSpan? ShutdownTimeout = null);
 
 /// <summary>A preallocated, non-blocking completion sink. A full sink counts a drop instead of blocking or growing.
 /// <see cref="Accepted"/> counts attempts; a slot is read only after every attempt has been published.</summary>
@@ -810,6 +825,16 @@ sealed class LaneSFixture : IAsyncDisposable
     public TaskCompletionSource CleanupRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource NonCooperativeRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int BridgeCalls => Volatile.Read(ref bridgeCalls);
+    /// <summary>Completion and point counts when the host-stop recipe returned, and whether its wait timed out.</summary>
+    public TaskCompletionSource<(int Completions, int Points, bool TimedOut)> HostDrainReturned { get; } =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Dispatch through the budget without a request, as a worker or background caller would.</summary>
+    public ValueTask<OperationResult<Response>> DispatchDirectAsync(int id) =>
+        Budget.DispatchAsync<Request, Response>(Dispatcher, WorkId, new("A", id), new OperationContext("lanes-worker"));
+
+    /// <summary>Stop the host as its lifetime would, without the fixture's own release and abort.</summary>
+    public Task StopHostAsync() => app!.StopAsync();
 
     public static async Task<LaneSFixture> StartAsync(FixtureOptions options)
     {
@@ -832,6 +857,12 @@ sealed class LaneSFixture : IAsyncDisposable
         host.Logging.ClearProviders();
         host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
         host.Services.AddSingleton<ITransportOperationDispatcher>(new Bridge(this));
+        if (Options.ShutdownTimeout is { } shutdownTimeout)
+            host.Services.Configure<HostOptions>(hostOptions => hostOptions.ShutdownTimeout = shutdownTimeout);
+        // The host recipe under test: registered after CreateBuilder, so the host stops it before the web server.
+        if (Options.HostDrain != HostDrain.None)
+            host.Services.AddHostedService(_ => new DrainOnHostStop(Budget, Options.HostDrain,
+                returned: timedOut => HostDrainReturned.TrySetResult((Sink.Accepted, Metrics.DispatchCount, timedOut))));
         host.Services.AddCehpalonGraphQL(new GraphQLOperationCatalog.Builder().AddQuery("work", WorkBinding).Build());
         app = host.Build();
         app.Use(async (http, next) =>

@@ -24,6 +24,37 @@ Partition by the authenticated principal or by a tenant claim validated during h
 
 This is a request-rate admission at the HTTP boundary. It is separate from `OperationConcurrencyBudget` (503), which holds capacity through handler cleanup. The contract tests use fixed one-permit windows; they make no throughput or fairness claim.
 
+## Draining the budget on host stop (host recipe, M0)
+
+The adapter registers no hosted service and never drains a budget itself. A host that owns an `OperationConcurrencyBudget` (or a `TenantOperationConcurrencyBudget`) can tie its drain to host shutdown with one `IHostedLifecycleService`:
+
+```csharp
+sealed class DrainOnHostStop(OperationConcurrencyBudget budget) : IHostedLifecycleService
+{
+    private Task drained = Task.CompletedTask;
+    public Task StoppingAsync(CancellationToken cancellationToken) { drained = budget.DrainAsync(); return Task.CompletedTask; }
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        try { await drained.WaitAsync(cancellationToken); }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { } // shutdown timeout reached
+    }
+    public Task StartingAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StartedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+    public Task StoppedAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}
+
+builder.Services.AddHostedService(_ => new DrainOnHostStop(budget));
+```
+
+How it behaves on a `WebApplication`, as the ShutdownVisibility contract checks observed:
+
+- **Admission closes first.** `StoppingAsync` runs before any service stops, so admission closes while the server is still waiting for in-flight requests. Nothing new is admitted after that: a worker-style dispatch receives `operation.capacity_exceeded`, and a request sent during stop was refused by the server at the transport.
+- **The server stops before the recipe.** A `WebApplication` stops its web server before user hosted services. The server's graceful stop waits for in-flight HTTP requests itself, then `StopAsync` above waits for admitted work that outlived its request or never had one, such as a worker dispatch. Completion records and histogram points are recorded before an admission is released, so they exist when the wait ends.
+- **The shutdown timeout bounds the wait.** `StopAsync` receives the host's shutdown token (`HostOptions.ShutdownTimeout`). When it fires, the wait ends without faulting host stop. Admitted work keeps running, admission stays closed, and each unit still completes exactly once. A recipe that awaits without the token blocks host stop until the work ends.
+
+The recipe proves no exporter delivery, durability, Worker or GraphQL behavior during stop, timing, or production readiness.
+
 ## Trusted-peer trace continuation (experimental, M0)
 
 `TrustedPeerTraceContinuation` is the opt-in trusted-peer branch of the draft #18 rule, ADR-0056 mechanism B. A host registers `LocalRootIngressPropagator` for every request and adds the step with `UseTrustedPeerTraceContinuation`. Place it after exception handling and authentication, and before authorization and endpoints. The GraphQL endpoint runs behind the same pipeline.
