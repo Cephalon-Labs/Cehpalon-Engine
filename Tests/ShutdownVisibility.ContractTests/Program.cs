@@ -147,6 +147,8 @@ await Check("recovery-over-http-stops-the-transport-on-rollback-and-serves-again
     await TransportRecovery.RecoveryOverHttpAsync(new()));
 await Control("control-rollback-that-leaves-the-host-serving-fails-transport-rollback", "transport-rollback", () =>
     TransportRecovery.RecoveryOverHttpAsync(new(LeakHostOnRollback: true)));
+await Control("control-core-drained-before-the-host-stops-fails-transport-order", "transport-order", () =>
+    TransportRecovery.RecoveryOverHttpAsync(new(DrainCoreBeforeHostStop: true)));
 await Check("host-stop-recipe-closes-admission-and-admits-nothing-new-while-an-http-unit-finishes", async () =>
     await HostStop.AdmissionClosesAtStoppingAsync(HostDrain.Awaited));
 await Check("host-stop-recipe-returns-only-after-an-admitted-worker-unit-is-visible", async () =>

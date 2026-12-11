@@ -9,28 +9,36 @@ using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 
 /// <summary>Broken fixtures for the transport-backed recovery row.</summary>
-sealed record TransportRecoveryOptions(bool LeakHostOnRollback = false);
+sealed record TransportRecoveryOptions(bool LeakHostOnRollback = false, bool DrainCoreBeforeHostStop = false);
 
 /// <summary>
 /// An entry-point module resource: a loopback HTTP host that serves the core module's budget and dispatcher. Disposing
-/// it stops the host, so rollback and lease disposal stop the transport before the core module drains its budget.
+/// it stops the host. <see cref="CoreOpenAtStop"/> records whether the core budget still admitted work when the stop
+/// began, so the row can assert that rollback and lease disposal stop the transport before the core module drains.
 /// </summary>
 sealed class HttpEntryModule : IAsyncDisposable
 {
     private static readonly OperationBinding<Request, Response> WorkBinding = new(LaneSFixture.WorkId, _ => null);
     private readonly WebApplication app;
-    private readonly bool leak;
+    private readonly DispatchModule core;
+    private readonly bool leak, drainCoreFirst;
+    private int disposed;
 
-    private HttpEntryModule(WebApplication app, Uri address, bool leak)
+    private HttpEntryModule(WebApplication app, Uri address, DispatchModule core, bool leak, bool drainCoreFirst)
     {
         this.app = app;
         Address = address;
+        this.core = core;
         this.leak = leak;
+        this.drainCoreFirst = drainCoreFirst;
     }
 
     public Uri Address { get; }
 
-    public static async Task<HttpEntryModule> StartAsync(DispatchModule core, bool leak)
+    /// <summary>Whether the core budget was still open when disposal began; null before disposal.</summary>
+    public bool? CoreOpenAtStop { get; private set; }
+
+    public static async Task<HttpEntryModule> StartAsync(DispatchModule core, bool leak, bool drainCoreFirst = false)
     {
         var host = WebApplication.CreateBuilder(new WebApplicationOptions { Args = [], EnvironmentName = "Production" });
         host.Logging.ClearProviders();
@@ -43,24 +51,34 @@ sealed class HttpEntryModule : IAsyncDisposable
             await next(http);
         });
         app.MapPost("/work", (RequestDelegate)(http => OperationHttpAdapter.ExecuteAsync(http, WorkBinding)));
-        using var startup = new CancellationTokenSource(LaneS.Watchdog);
-        await app.StartAsync(startup.Token);
-        var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
-        return new HttpEntryModule(app, new Uri(address), leak);
+        try
+        {
+            using var startup = new CancellationTokenSource(LaneS.Watchdog);
+            await app.StartAsync(startup.Token);
+            var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+            return new HttpEntryModule(app, new Uri(address), core, leak, drainCoreFirst);
+        }
+        catch
+        {
+            await app.DisposeAsync();
+            throw;
+        }
     }
 
-    /// <summary>Stop and dispose the host even when the broken fixture leaked it.</summary>
-    public async ValueTask StopLeakedAsync()
+    /// <summary>Stop and dispose the host once, including a host the broken fixture leaked.</summary>
+    public async ValueTask StopOnceAsync()
     {
+        if (Interlocked.Exchange(ref disposed, 1) != 0) return;
         await app.StopAsync();
         await app.DisposeAsync();
     }
 
     public async ValueTask DisposeAsync()
     {
+        if (drainCoreFirst) await core.Budget.DrainAsync(); // Broken fixture: drains the core before the transport stops.
+        CoreOpenAtStop ??= !core.Budget.GetSnapshot().IsAdmissionClosed;
         if (leak) return; // Broken fixture: rollback leaves the transport serving.
-        await app.StopAsync();
-        await app.DisposeAsync();
+        await StopOnceAsync();
     }
 
     public static async Task<(int Status, string Body)> PostAsync(Uri address, int id)
@@ -73,9 +91,9 @@ sealed class HttpEntryModule : IAsyncDisposable
             using var response = await client.PostAsync("/work", content);
             return ((int)response.StatusCode, await response.Content.ReadAsStringAsync());
         }
-        catch (Exception error) when (error is HttpRequestException or IOException or TaskCanceledException)
+        catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.ConnectionError)
         {
-            return (-1, ""); // Nothing listening: no response.
+            return (-1, ""); // Nothing listening. A timeout or a reset after connecting is a failure, not this.
         }
     }
 
@@ -89,8 +107,6 @@ sealed class HttpEntryModule : IAsyncDisposable
 
 static class TransportRecovery
 {
-    private const string CapacityCode = OperationConcurrencyBudget.CapacityExceededCode;
-
     /// <summary>
     /// A three-module plan whose middle module hosts HTTP over the core module's budget faults on its last activation.
     /// Rollback must stop the transport and drain the budget; a fresh activation must serve HTTP again; every served
@@ -115,6 +131,7 @@ static class TransportRecovery
 
         var sink = new CompletionSink(4);
         using var metrics = new MetricProbe(null, throwFromHistograms: false);
+        // The third module ("graphql") is a placeholder resource that faults on the first activation; it serves nothing.
         var cores = new List<DispatchModule>();
         var hosts = new List<HttpEntryModule>();
         var served = new List<string>();
@@ -128,7 +145,8 @@ static class TransportRecovery
                 return core;
             }
             if (id != order[1]) return new NoResource();
-            var host = await HttpEntryModule.StartAsync(cores[^1], options.LeakHostOnRollback && hosts.Count == 0);
+            var host = await HttpEntryModule.StartAsync(cores[^1], options.LeakHostOnRollback && hosts.Count == 0,
+                options.DrainCoreBeforeHostStop);
             hosts.Add(host);
             served.Add(RequireServed(await HttpEntryModule.PostAsync(host.Address, 10 + hosts.Count), 10 + hosts.Count));
             return host;
@@ -154,9 +172,17 @@ static class TransportRecovery
                 $"After rollback: {sink.Accepted} completions and {metrics.DispatchCount} points; expected 1 and 1.");
 
             var lease = await PlanActivator.ActivateAsync(plan, order.Select(id => Registration(id, false)));
-            LaneS.Require(hosts.Count == 2 && cores.Count == 2, "transport-recovery", "The fresh activation must start a new host.");
-            served.Add(RequireServed(await HttpEntryModule.PostAsync(hosts[1].Address, 40), 40));
-            await lease.DisposeAsync();
+            try
+            {
+                LaneS.Require(hosts.Count == 2 && cores.Count == 2, "transport-recovery", "The fresh activation must start a new host.");
+                served.Add(RequireServed(await HttpEntryModule.PostAsync(hosts[1].Address, 40), 40));
+            }
+            finally
+            {
+                await lease.DisposeAsync();
+            }
+            LaneS.Require(hosts.All(host => host.CoreOpenAtStop == true), "transport-order",
+                "Rollback and lease disposal must stop each HTTP host while its core budget is still open.");
             var afterDisposal = await HttpEntryModule.PostAsync(hosts[1].Address, 50);
             LaneS.Require(afterDisposal.Status == -1, "transport-recovery",
                 $"After lease disposal the fresh host must not answer; got {afterDisposal.Status}.");
@@ -170,13 +196,20 @@ static class TransportRecovery
             LaneS.Require(sink.Accepted == 3 && sink.Drops == 0 && sink.Nulls == 0 && records.All(r => r.Outcome == "success")
                 && points == "success:3", "transport-counts",
                 $"Expected 3 success completions and points (one per served request); got {sink.Accepted} and {points}.");
-            return $"served={string.Join(",", served)}; after rollback={rolledBack}; after disposal=no-response; " +
+            var expected = order.Take(2).Select(_ => ("activation", "success")).Append(("activation", "fault"))
+                .Concat(order.Take(2).Reverse().Select(_ => ("rollback", "success")))
+                .Concat(order.Select(_ => ("activation", "success")))
+                .Concat(order.Reverse().Select(_ => ("disposal", "success")))
+                .ToArray();
+            LaneS.Require(metrics.Lifecycle.ToArray().SequenceEqual(expected), "transport-recovery",
+                "Lifecycle " + string.Join(", ", metrics.Lifecycle) + "; expected " + string.Join(", ", expected) + ".");
+            return $"served={string.Join(",", served)}; host stopped before core drain; after rollback={rolledBack}; after disposal=no-response; " +
                 $"completions=success:3; histogram={points}";
         }
         finally
         {
-            if (options.LeakHostOnRollback && hosts.Count > 0)
-                await hosts[0].StopLeakedAsync();
+            foreach (var host in hosts)
+                await host.StopOnceAsync(); // No-op for hosts already stopped; stops a leaked or stranded one.
         }
     }
 
