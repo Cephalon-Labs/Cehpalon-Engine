@@ -48,6 +48,37 @@ child omits the overlapping request and must fail at `cold-overlap` after
 cleanup. These checks characterize the cold HTTP path separately from the
 primed drain rows.
 
+## Host-stop recipe
+
+Three rows run the host recipe documented in the HTTP adapter README
+(`DrainOnHostStop` in `HostStop.cs`) on a loopback `WebApplication`, each with a
+fresh host, budget, sink and listener.
+
+- **Admission at stopping.** While a non-cooperative HTTP unit is held, the host
+  starts to stop. The budget closes. A request sent during stop is not admitted:
+  it gets no response from the server (refused or reset; seen in every local
+  run) or a budget 503, and only a budget answer may reach the bridge. A
+  worker-style dispatch receives `operation.capacity_exceeded`. Host stop does
+  not complete, and the recipe's `StopAsync` has not begun, while the server
+  still waits for the held request. After release the unit returns 200, with
+  exactly one success completion and one point.
+- **Worker unit visible before stop returns.** With no request in flight, a
+  worker-style unit is admitted and held, and the host starts to stop. The
+  recipe must return only after one completion and one histogram point exist.
+  In the skip-wait control the recipe returns with 0 completions, so only the
+  recipe's own wait covers such work.
+- **Shutdown timeout.** With a 1 s `HostOptions.ShutdownTimeout`, host stop
+  returns without fault while the unit is still held. The recipe's wait ended at
+  the timeout with nothing recorded, admission stays closed with one admission,
+  and after release the unit completes exactly once.
+
+Finding, asserted by the first row (`server-first`): `WebApplicationBuilder`
+appends the web server's hosted service in `Build()`, after user services, so
+with the default sequential stop the server's graceful wait runs before the
+recipe's `StopAsync`. Closing admission in `StoppingAsync` is what stops new
+work; the wait in `StopAsync` matters for admitted work the server does not
+track. Other host builders, or `ServicesStopConcurrently`, change the order.
+
 ## Checks
 
 Each control names the marker its broken fixture must trip, and that marker
@@ -105,11 +136,18 @@ occurs once in the check it targets.
    - counting before the last completion arrives (`late-completion`);
    - starting the lifecycle listener after the faulting activation (`lifecycle`);
    - a bridge that lets an observer failure change the transport result
-     (`isolation`).
+     (`isolation`);
+   - a host without the recipe (`stop-closed`);
+   - concurrent service stop (`server-first`);
+   - a recipe that skips the drain wait (`drain-before-stop`);
+   - a recipe that awaits the drain without the shutdown token
+     (`timeout-stop`, after a 10 s bound).
 
 ## Limits
 
 These checks prove visibility on fixture hosts and loopback only. They do not
 prove export, durability, delivery to any backend, timing overhead or
-production readiness. Drain is still not wired to host shutdown; the fixture
-calls `DrainAsync` itself. The 10 s row makes one run take about 30 s.
+production readiness. The Lane S drain rows still call `DrainAsync` themselves;
+the host-stop rows cover the documented recipe on a loopback `WebApplication`
+only, not other hosts, Worker hosting or GraphQL during stop. The 10 s rows make
+one run take about 45 s.
