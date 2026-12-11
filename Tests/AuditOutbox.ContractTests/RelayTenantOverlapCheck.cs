@@ -23,19 +23,9 @@ static class RelayTenantOverlapCheck
             Require(await relay.RelayAsync(context) == 1, "Each relay must acknowledge exactly one row.");
         }, "outbox.relay", tenant: tenant.Value);
 
-        var claimA = new Call("claim", a, ports.FenceA, receipt);
-        var appendA = new Call("append", a, ports.FenceA, receipt);
-        var attemptA = new Call("ack-attempt", a, ports.FenceA, receipt);
-        var ackA = new Call("ack", a, ports.FenceA, receipt);
-        var releaseA = new Call("release", a, ports.FenceA, receipt);
-        var claimB = new Call("claim", b, ports.FenceB, receipt);
-        var appendB = new Call("append", b, ports.FenceB, receipt);
-        var attemptB = new Call("ack-attempt", b, ports.FenceB, receipt);
-        var ackB = new Call("ack", b, ports.FenceB, receipt);
-        var releaseB = new Call("release", b, ports.FenceB, receipt);
-
         var drainA = Drain(fixtureA, a);
         Task drainB = Task.CompletedTask;
+        Call[] expected = [];
         try
         {
             if (await Task.WhenAny(ports.AAtAck.Task, drainA).WaitAsync(Timeout) == drainA)
@@ -43,6 +33,12 @@ static class RelayTenantOverlapCheck
             Require(ports.AAtAck.Task.IsCompletedSuccessfully && !drainA.IsCompleted,
                 "A must stop inside acknowledgement.");
             var paused = ports.Snapshot();
+            var leaseA = paused.Fences.Single().Value;
+            var claimA = new Call("claim", a, leaseA, receipt);
+            var appendA = new Call("append", a, leaseA, receipt);
+            var attemptA = new Call("ack-attempt", a, leaseA, receipt);
+            var ackA = new Call("ack", a, leaseA, receipt);
+            var releaseA = new Call("release", a, leaseA, receipt);
             Require(paused.Calls.SequenceEqual([claimA, appendA, attemptA]),
                 "A must claim and append its row before pausing.");
             Require(paused.Delivered.SequenceEqual([JsonSerializer.Serialize(rowA)]),
@@ -52,10 +48,19 @@ static class RelayTenantOverlapCheck
             await drainB.WaitAsync(Timeout);
             Require(!drainA.IsCompleted, "B must finish while A is still paused.");
             var overlap = ports.Snapshot();
+            var leaseB = overlap.Calls.Single(call => call.Operation == "claim" && call.Tenant.Equals(b)).Fence;
+            Require(leaseB != leaseA, "The two claims must have distinct fences.");
+            var claimB = new Call("claim", b, leaseB, receipt);
+            var appendB = new Call("append", b, leaseB, receipt);
+            var attemptB = new Call("ack-attempt", b, leaseB, receipt);
+            var ackB = new Call("ack", b, leaseB, receipt);
+            var releaseB = new Call("release", b, leaseB, receipt);
+
+            expected = [claimA, appendA, attemptA, claimB, appendB, attemptB, ackB, releaseB, ackA, releaseA];
             Require(overlap.Calls.SequenceEqual([claimA, appendA, attemptA, claimB, appendB, attemptB, ackB, releaseB]),
                 "B must use only its own tenant, receipt and fence.");
             Require(overlap.Pending.SequenceEqual([rowA]) &&
-                overlap.Fences.SequenceEqual([KeyValuePair.Create(a, ports.FenceA)]),
+                overlap.Fences.SequenceEqual([KeyValuePair.Create(a, leaseA)]),
                 "B must leave A's pending row and live fence intact.");
             Require(overlap.Delivered.SequenceEqual([JsonSerializer.Serialize(rowA), JsonSerializer.Serialize(rowB)]),
                 "The shared sink must deliver both distinct payloads under the same receipt ID.");
@@ -67,13 +72,13 @@ static class RelayTenantOverlapCheck
         }
 
         var completed = ports.Snapshot();
-        Require(completed.Calls.SequenceEqual([claimA, appendA, attemptA, claimB, appendB, attemptB, ackB, releaseB, ackA, releaseA]),
+        Require(completed.Calls.SequenceEqual(expected),
             "Resuming A must acknowledge and release only A's fence without another append.");
         Require(completed.Pending.Length == 0 && completed.Fences.Length == 0 && completed.Delivered.Length == 2,
             "Both rows must be delivered with no pending rows or live fences.");
     }
 
-    public static async Task RunCancellation(Func<TenantId, Guid, string, TenantChangeAuditRecord> row)
+    public static async Task RunCancellationAndReplay(Func<TenantId, Guid, string, TenantChangeAuditRecord> row)
     {
         TenantId a = new("A"), b = new("B");
         var receipt = Guid.NewGuid();
@@ -85,6 +90,7 @@ static class RelayTenantOverlapCheck
         var relay = TenantChangeAuditOutboxRelay.Activate(true, () => ports, () => ports,
             timeProvider: fixtureA.Clock)!;
         using var cancelA = new CancellationTokenSource();
+        using var retryToken = new CancellationTokenSource();
 
         var drainA = fixtureA.Run(async context =>
         {
@@ -105,18 +111,8 @@ static class RelayTenantOverlapCheck
         }, "outbox.relay", tenant: a.Value);
 
         var drainB = Task.CompletedTask;
-        var beforeCancellation = new Call[]
-        {
-            new("claim", a, ports.FenceA, receipt),
-            new("append", a, ports.FenceA, receipt),
-            new("ack-attempt", a, ports.FenceA, receipt),
-            new("claim", b, ports.FenceB, receipt),
-            new("append", b, ports.FenceB, receipt),
-            new("ack-attempt", b, ports.FenceB, receipt)
-        };
-        var releaseA = new Call("release", a, ports.FenceA, receipt);
-        var fenceA = KeyValuePair.Create(a, ports.FenceA);
-        var fenceB = KeyValuePair.Create(b, ports.FenceB);
+        var replayA = Task.CompletedTask;
+        Call[] expected = [];
         var payloads = new[] { JsonSerializer.Serialize(rowA), JsonSerializer.Serialize(rowB) };
 
         try
@@ -130,6 +126,21 @@ static class RelayTenantOverlapCheck
             await ports.BAtAck.Task.WaitAsync(Timeout);
             Require(!drainA.IsCompleted && !drainB.IsCompleted, "Both acknowledgements must be pending.");
             var paused = ports.Snapshot();
+            var leaseA = paused.Fences.Single(fence => fence.Key.Equals(a)).Value;
+            var leaseB = paused.Fences.Single(fence => fence.Key.Equals(b)).Value;
+            Require(leaseA != leaseB, "The original claims must have distinct fences.");
+            var beforeCancellation = new Call[]
+            {
+                new("claim", a, leaseA, receipt),
+                new("append", a, leaseA, receipt),
+                new("ack-attempt", a, leaseA, receipt),
+                new("claim", b, leaseB, receipt),
+                new("append", b, leaseB, receipt),
+                new("ack-attempt", b, leaseB, receipt)
+            };
+            var releaseA = new Call("release", a, leaseA, receipt);
+            var fenceA = KeyValuePair.Create(a, leaseA);
+            var fenceB = KeyValuePair.Create(b, leaseB);
             Require(paused.Calls.SequenceEqual(beforeCancellation) &&
                 paused.Pending.SequenceEqual([rowA, rowB]) && paused.Fences.SequenceEqual([fenceA, fenceB]) &&
                 paused.Delivered.SequenceEqual(payloads),
@@ -144,6 +155,40 @@ static class RelayTenantOverlapCheck
                 cancelled.Delivered.SequenceEqual(payloads),
                 "A must release only its own fence without acknowledging either row or changing either payload.");
 
+            replayA = fixtureA.Run(async context =>
+            {
+                Require(context.Tenant.Equals(a), "Dispatcher must admit tenant A for replay.");
+                Require(await relay.RelayAsync(context, cancellationToken: retryToken.Token) == 1,
+                    "A must acknowledge exactly one row on replay.");
+            }, "outbox.relay", tenant: a.Value);
+
+            await ports.ReplayAtAck.Task.WaitAsync(Timeout);
+            Require(!replayA.IsCompleted && !drainB.IsCompleted,
+                "Both replay A and original B must be waiting for acknowledgement.");
+            var replayPaused = ports.Snapshot();
+            var replayLease = replayPaused.Fences.Single(fence => fence.Key.Equals(a)).Value;
+            Require(replayLease != leaseA && replayLease != leaseB, "Replay must acquire a new fence.");
+            Call[] beforeReplayAck = [.. beforeCancellation, releaseA,
+                new("claim", a, replayLease, receipt), new("append", a, replayLease, receipt),
+                new("ack-attempt", a, replayLease, receipt)];
+            Require(replayPaused.Calls.SequenceEqual(beforeReplayAck) &&
+                replayPaused.Pending.SequenceEqual([rowA, rowB]) &&
+                replayPaused.Fences.Contains(fenceB) && replayPaused.Fences.Length == 2 &&
+                replayPaused.Delivered.SequenceEqual(payloads),
+                "A's second append must keep one stored A payload and preserve B's pending row and fence.");
+
+            ports.ResumeReplay.TrySetResult();
+            await replayA.WaitAsync(Timeout);
+            Require(!drainB.IsCompleted, "Replay A must finish while B is still waiting.");
+            Call[] afterReplay = [.. beforeReplayAck, new("ack", a, replayLease, receipt),
+                new("release", a, replayLease, receipt)];
+            var replayed = ports.Snapshot();
+            Require(replayed.Calls.SequenceEqual(afterReplay) &&
+                replayed.Pending.SequenceEqual([rowB]) && replayed.Fences.SequenceEqual([fenceB]) &&
+                replayed.Delivered.SequenceEqual(payloads),
+                "Replay must acknowledge and release only A's new lease while B retains its original state.");
+
+            expected = [.. afterReplay, new("ack", b, leaseB, receipt), new("release", b, leaseB, receipt)];
             ports.ResumeB.TrySetResult();
             await drainB.WaitAsync(Timeout);
         }
@@ -151,15 +196,15 @@ static class RelayTenantOverlapCheck
         {
             ports.ResumeA.TrySetResult();
             ports.ResumeB.TrySetResult();
-            await Task.WhenAll(drainA, drainB).WaitAsync(Timeout);
+            ports.ResumeReplay.TrySetResult();
+            await Task.WhenAll(drainA, drainB, replayA).WaitAsync(Timeout);
         }
 
         var completed = ports.Snapshot();
-        Require(completed.Calls.SequenceEqual([.. beforeCancellation, releaseA,
-                new("ack", b, ports.FenceB, receipt), new("release", b, ports.FenceB, receipt)]) &&
-            completed.Pending.SequenceEqual([rowA]) && completed.Fences.Length == 0 &&
+        Require(completed.Calls.SequenceEqual(expected) &&
+            completed.Pending.Length == 0 && completed.Fences.Length == 0 &&
             completed.Delivered.SequenceEqual(payloads),
-            "B must acknowledge its own row and release its original fence while A's row remains pending.");
+            "B must acknowledge and release its original fence, leaving only the two original payloads.");
     }
 
     private static void Require(bool condition, string message)
@@ -179,11 +224,11 @@ static class RelayTenantOverlapCheck
         private readonly Dictionary<(TenantId, Guid), string> delivered = [];
         private readonly List<Call> calls = [];
 
-        public Guid FenceA { get; } = Guid.NewGuid();
-        public Guid FenceB { get; } = Guid.NewGuid();
         public TaskCompletionSource AAtAck { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ResumeA { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public TaskCompletionSource ReplayAtAck { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ResumeReplay { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource BAtAck { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ResumeB { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -201,7 +246,7 @@ static class RelayTenantOverlapCheck
             {
                 var selected = pending.Where(record => record.Receipt.Tenant.Equals(tenant)).Take(maximum).ToArray();
                 Require(selected.Length == 1, "Claim must select one seeded tenant row.");
-                var fence = tenant.Equals(rowA.Receipt.Tenant) ? FenceA : FenceB;
+                var fence = Guid.NewGuid();
                 fences.Add(tenant, fence);
                 calls.Add(new("claim", tenant, fence, selected[0].Receipt.ReceiptId));
                 return ValueTask.FromResult<TenantChangeAuditOutboxLease?>(
@@ -228,10 +273,21 @@ static class RelayTenantOverlapCheck
             TenantChangeAuditOutboxLease lease, Guid receiptId, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            var isA = lease.Tenant.Equals(rowA.Receipt.Tenant);
+            bool isReplay;
             lock (gate)
+            {
+                isReplay = isA && calls.First(call => call.Operation == "claim" &&
+                    call.Tenant.Equals(lease.Tenant)).Fence != lease.LeaseId;
                 calls.Add(new("ack-attempt", lease.Tenant, lease.LeaseId, receiptId));
+            }
 
-            if (lease.Tenant.Equals(rowA.Receipt.Tenant))
+            if (isReplay)
+            {
+                ReplayAtAck.TrySetResult();
+                await ResumeReplay.Task.WaitAsync(ct);
+            }
+            else if (isA)
             {
                 AAtAck.TrySetResult();
                 await ResumeA.Task.WaitAsync(ct);
