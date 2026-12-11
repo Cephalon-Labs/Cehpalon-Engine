@@ -137,7 +137,9 @@ occurs once in the check it targets.
      late-listener control.
    - **Over GraphQL**: the same row sends single-field GraphQL documents to
      the module host's `/graphql` endpoint instead, with exact bodies and the
-     same counts.
+     same counts. It has no `transport-order` control of its own (the HTTP
+     control covers the same disposal path), is not rerun under item 4, and
+     has no late-listener control.
 4. **Failure isolation.** Item 1, the cooperative row of item 2, and item 3 run
    again with a completion callback and
    a measurement listener that both throw after recording. Each summary must
@@ -156,10 +158,11 @@ occurs once in the check it targets.
      (`isolation`);
    - a host without the recipe (`stop-closed`);
    - concurrent service stop (`server-first`);
-   - a rollback that leaves the first HTTP host serving (`transport-rollback`;
-     the leaked host answers with a 503 from the closed budget), and the same
-     over GraphQL (the leaked host answers 200 with an
-     `operation.capacity_exceeded` GraphQL error);
+   - a rollback that leaves the first HTTP host serving (`transport-rollback`),
+     and the same over GraphQL. Each control first requires the leaked host's
+     own answer through the selected transport: 503 with
+     `operation.capacity_exceeded` over HTTP, and 200 with that code as a
+     GraphQL error;
    - an HTTP module that drains the core budget before its host stops
      (`transport-order`);
    - a recipe that skips the drain wait (`drain-before-stop`);

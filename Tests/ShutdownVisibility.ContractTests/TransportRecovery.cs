@@ -2,8 +2,8 @@ using System.Net;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
-using Cehpalon.Engine.Composition;
 using System.Text.Json.Nodes;
+using Cehpalon.Engine.Composition;
 using Cehpalon.Engine.Core;
 using Cehpalon.Engine.Transports.GraphQL;
 using Cehpalon.Engine.Transports.Http;
@@ -169,11 +169,15 @@ static class TransportRecovery
             }
             catch (InvalidOperationException error) when (error.Message == "Fixed activation fault.") { }
 
-            LaneS.Require(cores.Count == 1 && hosts.Count == 1, "transport-recovery", "Expected one core and one HTTP host.");
+            LaneS.Require(cores.Count == 1 && hosts.Count == 1, "transport-recovery", "Expected one core and one entry host.");
             LaneS.Require(cores[0].Budget.GetSnapshot() == new OperationConcurrencySnapshot(1, 0, true), "transport-recovery",
                 "Rollback must drain and close the first core budget.");
             var afterRollback = await HttpEntryModule.PostAsync(hosts[0].Address, 30, options.GraphQL);
             var rolledBack = afterRollback.Status == -1 ? "no-response" : $"{afterRollback.Status},{Code(afterRollback.Body)}";
+            // The leak control must observe the leaked host's own answer through the selected transport, not just any answer.
+            var leakedAnswer = (options.GraphQL ? "200," : "503,") + OperationConcurrencyBudget.CapacityExceededCode;
+            LaneS.Require(!options.LeakHostOnRollback || rolledBack == leakedAnswer, "control-answer",
+                $"The leaked host must answer {leakedAnswer}; got {rolledBack}.");
             LaneS.Require(rolledBack == "no-response", "transport-rollback",
                 $"After rollback the first host must not answer; got {rolledBack}.");
             LaneS.Require(sink.Accepted == 1 && metrics.DispatchCount == 1, "transport-counts",
@@ -190,7 +194,7 @@ static class TransportRecovery
                 await lease.DisposeAsync();
             }
             LaneS.Require(hosts.All(host => host.CoreOpenAtStop == true), "transport-order",
-                "Rollback and lease disposal must stop each HTTP host while its core budget is still open.");
+                "Rollback and lease disposal must stop each entry host while its core budget is still open.");
             var afterDisposal = await HttpEntryModule.PostAsync(hosts[1].Address, 50, options.GraphQL);
             LaneS.Require(afterDisposal.Status == -1, "transport-recovery",
                 $"After lease disposal the fresh host must not answer; got {afterDisposal.Status}.");
