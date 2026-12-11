@@ -2,17 +2,20 @@ using System.Net;
 using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Cehpalon.Engine.Composition;
 using Cehpalon.Engine.Core;
+using Cehpalon.Engine.Transports.GraphQL;
 using Cehpalon.Engine.Transports.Http;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 
 /// <summary>Broken fixtures for the transport-backed recovery row.</summary>
-sealed record TransportRecoveryOptions(bool LeakHostOnRollback = false, bool DrainCoreBeforeHostStop = false);
+sealed record TransportRecoveryOptions(bool LeakHostOnRollback = false, bool DrainCoreBeforeHostStop = false, bool GraphQL = false);
 
 /// <summary>
-/// An entry-point module resource: a loopback HTTP host that serves the core module's budget and dispatcher. Disposing
+/// An entry-point module resource: a loopback host that serves the core module's budget and dispatcher over HTTP
+/// (<c>/work</c>) and GraphQL (<c>/graphql</c>, field <c>work</c>). Disposing
 /// it stops the host. <see cref="CoreOpenAtStop"/> records whether the core budget still admitted work when the stop
 /// began, so the row can assert that rollback and lease disposal stop the transport before the core module drains.
 /// </summary>
@@ -44,6 +47,7 @@ sealed class HttpEntryModule : IAsyncDisposable
         host.Logging.ClearProviders();
         host.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, 0));
         host.Services.AddSingleton<ITransportOperationDispatcher>(new Bridge(core));
+        host.Services.AddCehpalonGraphQL(new GraphQLOperationCatalog.Builder().AddQuery("work", WorkBinding).Build());
         var app = host.Build();
         app.Use(async (http, next) =>
         {
@@ -51,6 +55,7 @@ sealed class HttpEntryModule : IAsyncDisposable
             await next(http);
         });
         app.MapPost("/work", (RequestDelegate)(http => OperationHttpAdapter.ExecuteAsync(http, WorkBinding)));
+        app.MapCehpalonGraphQL();
         try
         {
             using var startup = new CancellationTokenSource(LaneS.Watchdog);
@@ -81,14 +86,17 @@ sealed class HttpEntryModule : IAsyncDisposable
         await StopOnceAsync();
     }
 
-    public static async Task<(int Status, string Body)> PostAsync(Uri address, int id)
+    public static async Task<(int Status, string Body)> PostAsync(Uri address, int id, bool graphQL = false)
     {
         using var client = new HttpClient(new SocketsHttpHandler { UseProxy = false })
             { BaseAddress = address, Timeout = LaneS.Watchdog };
         try
         {
-            using var content = new StringContent(JsonSerializer.Serialize(new { tenant = "A", id }), Encoding.UTF8, "application/json");
-            using var response = await client.PostAsync("/work", content);
+            var json = graphQL
+                ? JsonSerializer.Serialize(new { query = "{ w: work(input:{tenant:\"A\",id:" + id + "}){ id label } }" })
+                : JsonSerializer.Serialize(new { tenant = "A", id });
+            using var content = new StringContent(json, Encoding.UTF8, "application/json");
+            using var response = await client.PostAsync(graphQL ? "/graphql" : "/work", content);
             return ((int)response.StatusCode, await response.Content.ReadAsStringAsync());
         }
         catch (HttpRequestException error) when (error.HttpRequestError == HttpRequestError.ConnectionError)
@@ -148,7 +156,7 @@ static class TransportRecovery
             var host = await HttpEntryModule.StartAsync(cores[^1], options.LeakHostOnRollback && hosts.Count == 0,
                 options.DrainCoreBeforeHostStop);
             hosts.Add(host);
-            served.Add(RequireServed(await HttpEntryModule.PostAsync(host.Address, 10 + hosts.Count), 10 + hosts.Count));
+            served.Add(RequireServed(await HttpEntryModule.PostAsync(host.Address, 10 + hosts.Count, options.GraphQL), 10 + hosts.Count, options.GraphQL));
             return host;
         });
 
@@ -161,11 +169,15 @@ static class TransportRecovery
             }
             catch (InvalidOperationException error) when (error.Message == "Fixed activation fault.") { }
 
-            LaneS.Require(cores.Count == 1 && hosts.Count == 1, "transport-recovery", "Expected one core and one HTTP host.");
+            LaneS.Require(cores.Count == 1 && hosts.Count == 1, "transport-recovery", "Expected one core and one entry host.");
             LaneS.Require(cores[0].Budget.GetSnapshot() == new OperationConcurrencySnapshot(1, 0, true), "transport-recovery",
                 "Rollback must drain and close the first core budget.");
-            var afterRollback = await HttpEntryModule.PostAsync(hosts[0].Address, 30);
+            var afterRollback = await HttpEntryModule.PostAsync(hosts[0].Address, 30, options.GraphQL);
             var rolledBack = afterRollback.Status == -1 ? "no-response" : $"{afterRollback.Status},{Code(afterRollback.Body)}";
+            // The leak control must observe the leaked host's own answer through the selected transport, not just any answer.
+            var leakedAnswer = (options.GraphQL ? "200," : "503,") + OperationConcurrencyBudget.CapacityExceededCode;
+            LaneS.Require(!options.LeakHostOnRollback || rolledBack == leakedAnswer, "control-answer",
+                $"The leaked host must answer {leakedAnswer}; got {rolledBack}.");
             LaneS.Require(rolledBack == "no-response", "transport-rollback",
                 $"After rollback the first host must not answer; got {rolledBack}.");
             LaneS.Require(sink.Accepted == 1 && metrics.DispatchCount == 1, "transport-counts",
@@ -175,15 +187,15 @@ static class TransportRecovery
             try
             {
                 LaneS.Require(hosts.Count == 2 && cores.Count == 2, "transport-recovery", "The fresh activation must start a new host.");
-                served.Add(RequireServed(await HttpEntryModule.PostAsync(hosts[1].Address, 40), 40));
+                served.Add(RequireServed(await HttpEntryModule.PostAsync(hosts[1].Address, 40, options.GraphQL), 40, options.GraphQL));
             }
             finally
             {
                 await lease.DisposeAsync();
             }
             LaneS.Require(hosts.All(host => host.CoreOpenAtStop == true), "transport-order",
-                "Rollback and lease disposal must stop each HTTP host while its core budget is still open.");
-            var afterDisposal = await HttpEntryModule.PostAsync(hosts[1].Address, 50);
+                "Rollback and lease disposal must stop each entry host while its core budget is still open.");
+            var afterDisposal = await HttpEntryModule.PostAsync(hosts[1].Address, 50, options.GraphQL);
             LaneS.Require(afterDisposal.Status == -1, "transport-recovery",
                 $"After lease disposal the fresh host must not answer; got {afterDisposal.Status}.");
             LaneS.Require(cores[1].Budget.GetSnapshot() == new OperationConcurrencySnapshot(1, 0, true), "transport-recovery",
@@ -203,7 +215,7 @@ static class TransportRecovery
                 .ToArray();
             LaneS.Require(metrics.Lifecycle.ToArray().SequenceEqual(expected), "transport-recovery",
                 "Lifecycle " + string.Join(", ", metrics.Lifecycle) + "; expected " + string.Join(", ", expected) + ".");
-            return $"served={string.Join(",", served)}; host stopped before core drain; after rollback={rolledBack}; after disposal=no-response; " +
+            return $"{(options.GraphQL ? "GraphQL" : "HTTP")} served={string.Join(",", served)}; host stopped before core drain; after rollback={rolledBack}; after disposal=no-response; " +
                 $"completions=success:3; histogram={points}";
         }
         finally
@@ -213,17 +225,27 @@ static class TransportRecovery
         }
     }
 
-    private static string RequireServed((int Status, string Body) response, int id)
+    private static string RequireServed((int Status, string Body) response, int id, bool graphQL)
     {
-        LaneS.Require(response.Status == 200
-            && JsonSerializer.Deserialize<Response>(response.Body, JsonSerializerOptions.Web) == new Response("A", id, "ok"),
+        LaneS.Require(response.Status == 200 && (graphQL
+                ? JsonNode.DeepEquals(JsonNode.Parse(response.Body),
+                    JsonNode.Parse("{\"data\":{\"w\":{\"id\":" + id + ",\"label\":\"ok\"}}}"))
+                : JsonSerializer.Deserialize<Response>(response.Body, JsonSerializerOptions.Web) == new Response("A", id, "ok")),
             "transport-served", $"Expected 200 with id {id}; got {response.Status} {response.Body}.");
         return id.ToString(System.Globalization.CultureInfo.InvariantCulture);
     }
 
     private static string Code(string body)
     {
-        try { return JsonDocument.Parse(body).RootElement.GetProperty("code").GetString() ?? ""; }
-        catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException) { return ""; }
+        try
+        {
+            using var document = JsonDocument.Parse(body);
+            var root = document.RootElement;
+            if (root.TryGetProperty("code", out var code)) return code.GetString() ?? "";
+            // A GraphQL error carries its code in the first error's extensions.
+            return root.GetProperty("errors")[0].GetProperty("extensions").GetProperty("code").GetString() ?? "";
+        }
+        catch (Exception error) when (error is JsonException or KeyNotFoundException or InvalidOperationException
+            or IndexOutOfRangeException) { return ""; }
     }
 }
