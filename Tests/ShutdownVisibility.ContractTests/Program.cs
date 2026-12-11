@@ -149,6 +149,10 @@ await Control("control-rollback-that-leaves-the-host-serving-fails-transport-rol
     TransportRecovery.RecoveryOverHttpAsync(new(LeakHostOnRollback: true)));
 await Control("control-core-drained-before-the-host-stops-fails-transport-order", "transport-order", () =>
     TransportRecovery.RecoveryOverHttpAsync(new(DrainCoreBeforeHostStop: true)));
+await Check("recovery-over-graphql-stops-the-transport-on-rollback-and-serves-again-after-reactivation", async () =>
+    await TransportRecovery.RecoveryOverHttpAsync(new(GraphQL: true)));
+await Control("control-graphql-rollback-that-leaves-the-host-serving-fails-transport-rollback", "transport-rollback", () =>
+    TransportRecovery.RecoveryOverHttpAsync(new(LeakHostOnRollback: true, GraphQL: true)));
 await Check("host-stop-recipe-closes-admission-and-admits-nothing-new-while-an-http-unit-finishes", async () =>
     await HostStop.AdmissionClosesAtStoppingAsync(HostDrain.Awaited));
 await Check("host-stop-recipe-returns-only-after-an-admitted-worker-unit-is-visible", async () =>
@@ -178,7 +182,7 @@ var report = new
     {
         "Cold dispatch histogram publication is exercised over HTTP and single-field GraphQL documents only, not multi-field documents or other transports. The drain rows use a primed instrument.",
         "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
-        "The lifecycle recovery row dispatches in process; the HTTP recovery row covers one loopback HTTP entry module only (no GraphQL, Worker or other transport). Both read budget state by snapshot, not by gauges.",
+        "The lifecycle recovery row dispatches in process; the transport recovery rows cover one loopback entry module serving HTTP or single-field GraphQL only (no Worker or other transport). Both read budget state by snapshot, not by gauges.",
         "Host-stop drain is shown for the README recipe on a loopback WebApplication only; other hosts, Worker and GraphQL during stop are not covered.",
         "The Lane S drain rows still call DrainAsync directly."
     },

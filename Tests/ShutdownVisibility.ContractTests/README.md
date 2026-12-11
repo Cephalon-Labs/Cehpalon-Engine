@@ -135,6 +135,9 @@ occurs once in the check it targets.
      is read by snapshot. "No response" means a connection error only; a
      timeout fails the row. This sub-row is not rerun under item 4 and has no
      late-listener control.
+   - **Over GraphQL**: the same row sends single-field GraphQL documents to
+     the module host's `/graphql` endpoint instead, with exact bodies and the
+     same counts.
 4. **Failure isolation.** Item 1, the cooperative row of item 2, and item 3 run
    again with a completion callback and
    a measurement listener that both throw after recording. Each summary must
@@ -154,7 +157,9 @@ occurs once in the check it targets.
    - a host without the recipe (`stop-closed`);
    - concurrent service stop (`server-first`);
    - a rollback that leaves the first HTTP host serving (`transport-rollback`;
-     the leaked host answers with a 503 from the closed budget);
+     the leaked host answers with a 503 from the closed budget), and the same
+     over GraphQL (the leaked host answers 200 with an
+     `operation.capacity_exceeded` GraphQL error);
    - an HTTP module that drains the core budget before its host stops
      (`transport-order`);
    - a recipe that skips the drain wait (`drain-before-stop`);
