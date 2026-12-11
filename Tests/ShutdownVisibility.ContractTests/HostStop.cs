@@ -17,13 +17,14 @@ enum HostDrain
 /// <summary>
 /// The host recipe documented in the README. <see cref="StoppingAsync"/> runs before any service or the web server
 /// stops, and closes the budget's admission. A <c>WebApplication</c> stops its web server before user hosted services,
-/// so the server stops accepting and waits for in-flight requests first. <see cref="StopAsync"/> then waits for any
+/// so the server stops accepting and waits for in-flight requests first. That order comes from WebApplicationBuilder's
+/// registration order with the default sequential stop; other host builders or <c>ServicesStopConcurrently</c> change it. <see cref="StopAsync"/> then waits for any
 /// admitted operation that outlives its request or never had one (for example a worker dispatch), bounded by the host's
 /// shutdown token. If that wait ends first, admitted work continues and admission stays closed. The <c>mode</c> switch
 /// and <c>returned</c> hook exist for the contract checks only.
 /// </summary>
-sealed class DrainOnHostStop(OperationConcurrencyBudget budget, HostDrain mode = HostDrain.Awaited, Action<bool>? returned = null)
-    : IHostedLifecycleService
+sealed class DrainOnHostStop(OperationConcurrencyBudget budget, HostDrain mode = HostDrain.Awaited,
+    Action<bool>? returned = null, Action? stopEntered = null) : IHostedLifecycleService
 {
     private Task drained = Task.CompletedTask;
 
@@ -35,6 +36,7 @@ sealed class DrainOnHostStop(OperationConcurrencyBudget budget, HostDrain mode =
 
     public async Task StopAsync(CancellationToken cancellationToken)
     {
+        stopEntered?.Invoke();
         var timedOut = false;
         try
         {
@@ -63,10 +65,12 @@ static class HostStop
     private const string CapacityCode = OperationConcurrencyBudget.CapacityExceededCode;
 
     /// <summary>Host stop closes admission while an HTTP unit is in flight. The in-flight unit completes with 200,
-    /// a request sent during stop is never admitted, and a worker-style dispatch after stopping is rejected.</summary>
-    public static async Task<string> AdmissionClosesAtStoppingAsync(HostDrain drain)
+    /// a request sent during stop is never admitted, a worker-style dispatch after stopping is rejected, and the
+    /// recipe's StopAsync does not begin while the server is still waiting for the held request.</summary>
+    public static async Task<string> AdmissionClosesAtStoppingAsync(HostDrain drain, bool servicesStopConcurrently = false)
     {
-        var f = await LaneSFixture.StartAsync(new(Capacity: 2, HoldCleanup: false, SinkCapacity: 4, WithCallback: true, HostDrain: drain));
+        var f = await LaneSFixture.StartAsync(new(Capacity: 2, HoldCleanup: false, SinkCapacity: 4, WithCallback: true,
+            HostDrain: drain, ServicesStopConcurrently: servicesStopConcurrently));
         string late;
         await using (f)
         {
@@ -76,25 +80,28 @@ static class HostStop
             var stopping = f.StopHostAsync();
             await WaitClosedAsync(f);
             var response = await f.PostHttpAsync("/work", 10).WaitAsync(LaneS.Watchdog);
-            late = response.Status == -1 ? "refused" : $"{response.Status},{Code(response.Body)}";
-            // The server may refuse the request at the transport, or the budget may reject it: neither admits it.
-            LaneS.Require(late is "refused" or "503," + CapacityCode, "stop-admission",
+            late = response.Status == -1 ? "no-response" : $"{response.Status},{Code(response.Body)}";
+            // The server may refuse or reset the request, or the budget may reject it: neither admits it.
+            LaneS.Require(late is "no-response" or "503," + CapacityCode, "stop-admission",
                 $"A request sent during host stop must not be admitted; got {late}.");
             var worker = await f.DispatchDirectAsync(20);
             LaneS.Require(!worker.IsSuccess && worker.Error!.Code == CapacityCode, "stop-admission",
                 "A worker-style dispatch after stopping must be rejected with " + CapacityCode + ".");
             LaneS.Require(!stopping.IsCompleted, "stop-order", "Host stop completed while an admitted HTTP unit was still held.");
+            LaneS.Require(!f.HostDrainStopEntered.Task.IsCompleted, "server-first",
+                "The recipe's StopAsync began while the server was still waiting for the held request.");
             f.NonCooperativeRelease.TrySetResult();
             var heldResponse = await held.WaitAsync(LaneS.Watchdog);
             LaneS.Require(heldResponse.Status == 200, "stop-held", $"The held unit must complete with 200; got {heldResponse.Status}.");
             await stopping.WaitAsync(LaneS.Watchdog);
-            LaneS.Require(late == "refused" || f.BridgeCalls == bridgeCalls + 1, "stop-admission",
-                "Only the late request may have reached the bridge.");
+            LaneS.Require(f.BridgeCalls - bridgeCalls == (late == "no-response" ? 0 : 1), "stop-admission",
+                "Only a late request answered by the budget may have reached the bridge.");
             RequireOneSuccess(f);
             f.MarkCounted();
         }
         f.RequireNothingAfterCounting();
-        return $"late request={late}; worker dispatch={CapacityCode}; held=200; completions=success:1; histogram=success:1";
+        return $"late request={late}; worker dispatch={CapacityCode}; recipe stop after server wait; held=200; " +
+            "completions=success:1; histogram=success:1";
     }
 
     /// <summary>With no HTTP request in flight, host stop returns only after an admitted worker-style unit's
@@ -111,8 +118,8 @@ static class HostStop
             await WaitClosedAsync(f);
             // A recipe that skips the wait returns at once; give it time to do so before the release.
             await Task.WhenAny(f.HostDrainReturned.Task, Task.Delay(Barrier));
-            LaneS.Require(!stopping.IsCompleted || drain != HostDrain.Awaited, "stop-order",
-                "Host stop completed while an admitted worker unit was still held.");
+            if (drain == HostDrain.Awaited)
+                LaneS.Require(!stopping.IsCompleted, "stop-order", "Host stop completed while an admitted worker unit was still held.");
             f.NonCooperativeRelease.TrySetResult();
             LaneS.Require((await unit.WaitAsync(LaneS.Watchdog)).IsSuccess, "stop-held", "The worker unit must succeed.");
             await stopping.WaitAsync(LaneS.Watchdog);

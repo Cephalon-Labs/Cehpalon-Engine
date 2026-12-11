@@ -145,6 +145,8 @@ await Check("host-shutdown-timeout-ends-the-recipe-wait-without-faulting-stop-an
     await HostStop.ShutdownTimeoutEndsWaitAsync(TimeSpan.FromSeconds(1), HostDrain.Awaited));
 await Control("control-host-without-the-recipe-fails-stop-admission", "stop-closed", () =>
     HostStop.AdmissionClosesAtStoppingAsync(HostDrain.None));
+await Control("control-concurrent-service-stop-fails-server-first-ordering", "server-first", () =>
+    HostStop.AdmissionClosesAtStoppingAsync(HostDrain.Awaited, servicesStopConcurrently: true));
 await Control("control-recipe-that-skips-the-drain-wait-fails-stop-ordering", "drain-before-stop", () =>
     HostStop.StopAwaitsAdmittedWorkerUnitAsync(HostDrain.NotAwaited));
 await Control("control-recipe-that-ignores-the-shutdown-token-fails-timeout-stop", "timeout-stop", () =>
@@ -640,7 +642,7 @@ static class LaneS
 sealed record FixtureOptions(
     int Capacity, bool HoldCleanup, int SinkCapacity, bool WithCallback, bool DeferCallback = false,
     bool DuplicateCallback = false, bool CallbackThrows = false, bool ListenerThrows = false, bool BreakIsolation = false,
-    HostDrain HostDrain = HostDrain.None, TimeSpan? ShutdownTimeout = null);
+    HostDrain HostDrain = HostDrain.None, TimeSpan? ShutdownTimeout = null, bool ServicesStopConcurrently = false);
 
 /// <summary>A preallocated, non-blocking completion sink. A full sink counts a drop instead of blocking or growing.
 /// <see cref="Accepted"/> counts attempts; a slot is read only after every attempt has been published.</summary>
@@ -828,6 +830,8 @@ sealed class LaneSFixture : IAsyncDisposable
     /// <summary>Completion and point counts when the host-stop recipe returned, and whether its wait timed out.</summary>
     public TaskCompletionSource<(int Completions, int Points, bool TimedOut)> HostDrainReturned { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>Set when the host-stop recipe's StopAsync begins.</summary>
+    public TaskCompletionSource HostDrainStopEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Dispatch through the budget without a request, as a worker or background caller would.</summary>
     public ValueTask<OperationResult<Response>> DispatchDirectAsync(int id) =>
@@ -859,10 +863,14 @@ sealed class LaneSFixture : IAsyncDisposable
         host.Services.AddSingleton<ITransportOperationDispatcher>(new Bridge(this));
         if (Options.ShutdownTimeout is { } shutdownTimeout)
             host.Services.Configure<HostOptions>(hostOptions => hostOptions.ShutdownTimeout = shutdownTimeout);
-        // The host recipe under test: registered after CreateBuilder, so the host stops it before the web server.
+        if (Options.ServicesStopConcurrently) // Broken ordering for the control only.
+            host.Services.Configure<HostOptions>(hostOptions => hostOptions.ServicesStopConcurrently = true);
+        // The host recipe under test. WebApplicationBuilder appends the web server's hosted service in Build(), after
+        // this one, and the host stops services in reverse order, so it stops the server first.
         if (Options.HostDrain != HostDrain.None)
             host.Services.AddHostedService(_ => new DrainOnHostStop(Budget, Options.HostDrain,
-                returned: timedOut => HostDrainReturned.TrySetResult((Sink.Accepted, Metrics.DispatchCount, timedOut))));
+                returned: timedOut => HostDrainReturned.TrySetResult((Sink.Accepted, Metrics.DispatchCount, timedOut)),
+                stopEntered: () => HostDrainStopEntered.TrySetResult()));
         host.Services.AddCehpalonGraphQL(new GraphQLOperationCatalog.Builder().AddQuery("work", WorkBinding).Build());
         app = host.Build();
         app.Use(async (http, next) =>

@@ -26,7 +26,7 @@ This is a request-rate admission at the HTTP boundary. It is separate from `Oper
 
 ## Draining the budget on host stop (host recipe, M0)
 
-The adapter registers no hosted service and never drains a budget itself. A host that owns an `OperationConcurrencyBudget` (or a `TenantOperationConcurrencyBudget`) can tie its drain to host shutdown with one `IHostedLifecycleService`:
+The adapter registers no hosted service and never drains a budget itself. A host that owns an `OperationConcurrencyBudget` can tie its drain to host shutdown with one `IHostedLifecycleService`. `TenantOperationConcurrencyBudget.DrainAsync` has the same semantics, so a host can adapt the parameter type; that variant is not covered by the checks.
 
 ```csharp
 sealed class DrainOnHostStop(OperationConcurrencyBudget budget) : IHostedLifecycleService
@@ -47,11 +47,11 @@ sealed class DrainOnHostStop(OperationConcurrencyBudget budget) : IHostedLifecyc
 builder.Services.AddHostedService(_ => new DrainOnHostStop(budget));
 ```
 
-How it behaves on a `WebApplication`, as the ShutdownVisibility contract checks observed:
+How it behaves on a `WebApplication` with the default sequential stop, as the ShutdownVisibility contract checks assert on .NET 11 GA:
 
-- **Admission closes first.** `StoppingAsync` runs before any service stops, so admission closes while the server is still waiting for in-flight requests. Nothing new is admitted after that: a worker-style dispatch receives `operation.capacity_exceeded`, and a request sent during stop was refused by the server at the transport.
-- **The server stops before the recipe.** A `WebApplication` stops its web server before user hosted services. The server's graceful stop waits for in-flight HTTP requests itself, then `StopAsync` above waits for admitted work that outlived its request or never had one, such as a worker dispatch. Completion records and histogram points are recorded before an admission is released, so they exist when the wait ends.
-- **The shutdown timeout bounds the wait.** `StopAsync` receives the host's shutdown token (`HostOptions.ShutdownTimeout`). When it fires, the wait ends without faulting host stop. Admitted work keeps running, admission stays closed, and each unit still completes exactly once. A recipe that awaits without the token blocks host stop until the work ends.
+- **Admission closes first.** `StoppingAsync` runs before any service stops, so admission closes while the server is still waiting for in-flight requests. Nothing new is admitted after that. A worker-style dispatch receives `operation.capacity_exceeded`. A request sent during stop is either refused or reset by the server, or, if it arrives before the server stops accepting, rejected by the budget with `operation.capacity_exceeded` (503). Clients can see either outcome.
+- **The server stops before the recipe.** `WebApplicationBuilder` appends the web server's hosted service in `Build()`, after user hosted services, and the host stops services in reverse order. So the server's graceful stop waits for in-flight HTTP requests first, and only then does `StopAsync` above wait for admitted work that outlived its request or never had one, such as a worker dispatch. A host built with `ConfigureWebHostDefaults` stops in its own registration order, and `HostOptions.ServicesStopConcurrently` stops them together. Completion records and histogram points are recorded before an admission is released, so they exist when the wait ends.
+- **The shutdown timeout bounds the wait.** `StopAsync` receives the host's shutdown token (`HostOptions.ShutdownTimeout`). The token is created once for the whole stop, so the server's graceful wait uses the same budget and the recipe gets what is left. When it fires, the wait ends without faulting host stop. Admitted work keeps running, admission stays closed, and each unit still completes exactly once. On .NET 11 GA, a recipe that awaits without the token blocks host stop until the work ends.
 
 The recipe proves no exporter delivery, durability, Worker or GraphQL behavior during stop, timing, or production readiness.
 
