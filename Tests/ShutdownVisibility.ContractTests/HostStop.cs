@@ -88,6 +88,8 @@ static class HostStop
             LaneS.Require(!worker.IsSuccess && worker.Error!.Code == CapacityCode, "stop-admission",
                 "A worker-style dispatch after stopping must be rejected with " + CapacityCode + ".");
             LaneS.Require(!stopping.IsCompleted, "stop-order", "Host stop completed while an admitted HTTP unit was still held.");
+            // Give a mis-ordered host time to call the recipe's StopAsync before checking.
+            await Task.WhenAny(f.HostDrainStopEntered.Task, Task.Delay(TimeSpan.FromMilliseconds(500)));
             LaneS.Require(!f.HostDrainStopEntered.Task.IsCompleted, "server-first",
                 "The recipe's StopAsync began while the server was still waiting for the held request.");
             f.NonCooperativeRelease.TrySetResult();
