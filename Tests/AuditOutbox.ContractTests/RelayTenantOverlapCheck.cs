@@ -343,6 +343,137 @@ static class RelayTenantOverlapCheck
             "Only A may acknowledge and release on retry, leaving one stored payload per tenant and no pending work.");
     }
 
+    public static async Task RunStaleRelease(Func<TenantId, Guid, string, TenantChangeAuditRecord> row)
+    {
+        TenantId a = new("A"), b = new("B");
+        var receipt = Guid.NewGuid();
+        var rowA = row(a, receipt, "tenant A payload");
+        var rowB = row(b, receipt, "tenant B payload");
+        var clock = new Clock();
+        var sinkFailure = new InvalidOperationException("Sink failed after storing tenant A's record.");
+        var ports = new Ports(clock, rowA, rowB, pauseB: true, faultAfterStoreA: sinkFailure,
+            pauseFirstReleaseA: true);
+        var currentRelay = TenantChangeAuditOutboxRelay.Activate(true, () => ports, () => ports,
+            leaseDuration: TimeSpan.FromSeconds(15), timeProvider: clock)!;
+        var oldRelay = TenantChangeAuditOutboxRelay.Activate(true, () => ports, () => ports,
+            leaseDuration: TimeSpan.FromSeconds(1), timeProvider: clock)!;
+        var payloadA = JsonSerializer.Serialize(rowA);
+        var payloadB = JsonSerializer.Serialize(rowB);
+        AppendAttempt[] expectedAppends = [new(b, receipt, payloadB), new(a, receipt, payloadA),
+            new(a, receipt, payloadA)];
+
+        Task StartCurrent(TenantId tenant) => new Fixture().Run(async context =>
+        {
+            Require(context.Tenant.Equals(tenant), "The dispatcher must admit the requested tenant.");
+            Require(await currentRelay.RelayAsync(context) == 1, "The current claim must acknowledge one row.");
+        }, "outbox.relay", tenant: tenant.Value);
+
+        var drainB = StartCurrent(b);
+        Task oldA = Task.CompletedTask;
+        Task newA = Task.CompletedTask;
+        try
+        {
+            await RequirePaused(ports.BAtAck.Task, drainB, Timeout);
+            var leaseB = ports.Snapshot().Claims.Single();
+            Call[] beforeA = [new("claim", b, leaseB.LeaseId, receipt),
+                new("append", b, leaseB.LeaseId, receipt), new("ack-attempt", b, leaseB.LeaseId, receipt)];
+            Require(leaseB.Tenant.Equals(b), "B must hold the first claim.");
+
+            oldA = new Fixture().Run(async context =>
+            {
+                Require(context.Tenant.Equals(a), "The dispatcher must admit tenant A.");
+                try
+                {
+                    await oldRelay.RelayAsync(context);
+                    throw new InvalidOperationException("The first A append must fail after storage.");
+                }
+                catch (TenantChangeAuditOutboxRelayException error)
+                {
+                    Require(ReferenceEquals(error.PrimaryFailure, sinkFailure) && error.AcknowledgedCount == 0 &&
+                        error.MayHaveDelivered && error.ReleaseFailure is null,
+                        "The old relay must retain its sink failure after the stale release completes.");
+                }
+            }, "outbox.relay", tenant: a.Value);
+
+            var releaseWindow = TimeSpan.FromSeconds(4);
+            await RequirePaused(ports.OldAAtRelease.Task, oldA, releaseWindow);
+            var beforeExpiry = ports.Snapshot();
+            var oldLease = beforeExpiry.Claims.Single(claim => claim.Tenant.Equals(a));
+            Call[] beforeReclaim = [.. beforeA, new("claim", a, oldLease.LeaseId, receipt),
+                new("append", a, oldLease.LeaseId, receipt)];
+            Require(beforeExpiry.Calls.SequenceEqual(beforeReclaim) &&
+                beforeExpiry.Pending.SequenceEqual([rowA, rowB]) &&
+                beforeExpiry.Attempts.SequenceEqual(expectedAppends.Take(2)) && clock.Now < oldLease.ExpiresAtUtc,
+                "Old A must reach cleanup with its initial claim and both rows still pending.");
+
+            clock.Advance(TimeSpan.FromSeconds(2));
+            Require(clock.Now >= oldLease.ExpiresAtUtc && clock.Now < leaseB.ExpiresAtUtc,
+                "Only the old A claim must expire.");
+            newA = StartCurrent(a);
+            await RequirePaused(ports.ReplayAtAck.Task, newA, releaseWindow);
+            var beforeRelease = ports.Snapshot();
+            var newLease = beforeRelease.Claims.Single(claim => claim.Tenant.Equals(a));
+            Call[] beforeCleanup = [.. beforeReclaim, new("claim", a, newLease.LeaseId, receipt),
+                new("append", a, newLease.LeaseId, receipt), new("ack-attempt", a, newLease.LeaseId, receipt)];
+            Require(!oldA.IsCompleted && !drainB.IsCompleted &&
+                newLease.LeaseId != oldLease.LeaseId && newLease.LeaseId != leaseB.LeaseId &&
+                clock.Now < newLease.ExpiresAtUtc && beforeRelease.Claims.Length == 2 &&
+                beforeRelease.Claims.Contains(leaseB) && beforeRelease.Pending.SequenceEqual([rowA, rowB]) &&
+                beforeRelease.Calls.SequenceEqual(beforeCleanup) &&
+                beforeRelease.Attempts.SequenceEqual(expectedAppends),
+                "Both current claims and both rows must be intact while old A cleanup is paused.");
+
+            ports.ResumeOldARelease.TrySetResult();
+            await oldA.WaitAsync(releaseWindow);
+            var afterRelease = ports.Snapshot();
+            Call[] afterCleanup = [.. beforeCleanup, new("release-attempt", a, oldLease.LeaseId, receipt)];
+            Require(!newA.IsCompleted && !drainB.IsCompleted &&
+                afterRelease.Calls.SequenceEqual(afterCleanup) &&
+                afterRelease.Pending.SequenceEqual(beforeRelease.Pending) &&
+                afterRelease.Claims.SequenceEqual(beforeRelease.Claims) &&
+                afterRelease.Stored.SequenceEqual(beforeRelease.Stored) &&
+                afterRelease.Attempts.SequenceEqual(expectedAppends),
+                "Stale cleanup must use the original fence and change neither current claim nor pending row.");
+
+            ports.ResumeReplay.TrySetResult();
+            await newA.WaitAsync(Timeout);
+            var afterNewA = ports.Snapshot();
+            Require(!drainB.IsCompleted && afterNewA.Pending.SequenceEqual([rowB]) &&
+                afterNewA.Claims.SequenceEqual([leaseB]),
+                "Completing new A must leave only B's original row and claim.");
+
+            ports.ResumeB.TrySetResult();
+            await drainB.WaitAsync(Timeout);
+            var completed = ports.Snapshot();
+            Call[] expectedCalls = [.. afterCleanup, new("ack", a, newLease.LeaseId, receipt),
+                new("release-attempt", a, newLease.LeaseId, receipt), new("release", a, newLease.LeaseId, receipt),
+                new("ack", b, leaseB.LeaseId, receipt), new("release-attempt", b, leaseB.LeaseId, receipt),
+                new("release", b, leaseB.LeaseId, receipt)];
+            Require(completed.Calls.SequenceEqual(expectedCalls) && completed.Pending.Length == 0 &&
+                completed.Claims.Length == 0 && completed.Attempts.SequenceEqual(expectedAppends) &&
+                completed.Stored.Length == 2 &&
+                completed.Stored.Contains(new((a, receipt), payloadA)) &&
+                completed.Stored.Contains(new((b, receipt), payloadB)),
+                "Each current claim must acknowledge and release once with one stored payload per tenant receipt.");
+        }
+        finally
+        {
+            ports.ResumeOldARelease.TrySetResult();
+            ports.ResumeA.TrySetResult();
+            ports.ResumeReplay.TrySetResult();
+            ports.ResumeB.TrySetResult();
+            await Task.WhenAll(oldA, newA, drainB).WaitAsync(Timeout);
+        }
+    }
+
+    private static async Task RequirePaused(Task signal, Task operation, TimeSpan timeout)
+    {
+        if (await Task.WhenAny(signal, operation).WaitAsync(timeout) == operation)
+            await operation;
+        Require(signal.IsCompletedSuccessfully && !operation.IsCompleted,
+            "The relay must reach the expected barrier and stay pending.");
+    }
+
     private static void Require(bool condition, string message)
     {
         if (!condition)
@@ -354,12 +485,12 @@ static class RelayTenantOverlapCheck
     private sealed record AppendAttempt(TenantId Tenant, Guid Receipt, string Payload);
 
     private sealed class Ports(Clock clock, TenantChangeAuditRecord rowA, TenantChangeAuditRecord rowB,
-        bool pauseB = false, Exception? faultAfterStoreA = null)
+        bool pauseB = false, Exception? faultAfterStoreA = null, bool pauseFirstReleaseA = false)
         : ITenantChangeAuditOutboxSource, ITenantChangeAuditIdempotentSink
     {
         private readonly object gate = new();
         private readonly List<TenantChangeAuditRecord> pending = [rowA, rowB];
-        private readonly Dictionary<TenantId, Guid> fences = [];
+        private readonly Dictionary<TenantId, TenantChangeAuditOutboxLease> fences = [];
         private readonly Dictionary<(TenantId, Guid), string> delivered = [];
         private readonly List<Call> calls = [];
         private readonly List<AppendAttempt> appendAttempts = [];
@@ -372,11 +503,16 @@ static class RelayTenantOverlapCheck
         public TaskCompletionSource BAtAck { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ResumeB { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+        public TaskCompletionSource OldAAtRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource ResumeOldARelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
         public (Call[] Calls, TenantChangeAuditRecord[] Pending, KeyValuePair<TenantId, Guid>[] Fences,
-            string[] Delivered, AppendAttempt[] Attempts) Snapshot()
+            string[] Delivered, AppendAttempt[] Attempts, TenantChangeAuditOutboxLease[] Claims,
+            KeyValuePair<(TenantId, Guid), string>[] Stored) Snapshot()
         {
             lock (gate)
-                return ([.. calls], [.. pending], [.. fences], [.. delivered.Values], [.. appendAttempts]);
+                return ([.. calls], [.. pending], [.. fences.Select(pair => KeyValuePair.Create(pair.Key, pair.Value.LeaseId))],
+                    [.. delivered.Values], [.. appendAttempts], [.. fences.Values], [.. delivered]);
         }
 
         public ValueTask<TenantChangeAuditOutboxLease?> ClaimAsync(
@@ -387,11 +523,13 @@ static class RelayTenantOverlapCheck
             {
                 var selected = pending.Where(record => record.Receipt.Tenant.Equals(tenant)).Take(maximum).ToArray();
                 Require(selected.Length == 1, "Claim must select one seeded tenant row.");
-                var fence = Guid.NewGuid();
-                fences.Add(tenant, fence);
-                calls.Add(new("claim", tenant, fence, selected[0].Receipt.ReceiptId));
-                return ValueTask.FromResult<TenantChangeAuditOutboxLease?>(
-                    new(tenant, fence, clock.Now + leaseDuration, selected));
+                if (fences.TryGetValue(tenant, out var previous))
+                    Require(pauseFirstReleaseA && clock.Now >= previous.ExpiresAtUtc,
+                        "Only an expired provider claim may be replaced.");
+                var lease = new TenantChangeAuditOutboxLease(tenant, Guid.NewGuid(), clock.Now + leaseDuration, selected);
+                fences[tenant] = lease;
+                calls.Add(new("claim", tenant, lease.LeaseId, selected[0].Receipt.ReceiptId));
+                return ValueTask.FromResult<TenantChangeAuditOutboxLease?>(lease);
             }
         }
 
@@ -402,7 +540,7 @@ static class RelayTenantOverlapCheck
             {
                 var tenant = record.Receipt.Tenant;
                 var receipt = record.Receipt.ReceiptId;
-                calls.Add(new("append", tenant, fences[tenant], receipt));
+                calls.Add(new("append", tenant, fences[tenant].LeaseId, receipt));
                 var payload = JsonSerializer.Serialize(record);
                 appendAttempts.Add(new(tenant, receipt, payload));
                 var inserted = delivered.TryAdd((tenant, receipt), payload);
@@ -459,20 +597,35 @@ static class RelayTenantOverlapCheck
             }
         }
 
-        public ValueTask ReleaseAsync(TenantChangeAuditOutboxLease lease, CancellationToken ct)
+        public async ValueTask ReleaseAsync(TenantChangeAuditOutboxLease lease, CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            Require(ct.CanBeCanceled, "Release must have a bounded cleanup token.");
+            var tenant = lease.Tenant;
+            var receipt = lease.Records.Single().Receipt.ReceiptId;
+            if (pauseFirstReleaseA && tenant.Equals(rowA.Receipt.Tenant) &&
+                OldAAtRelease.TrySetResult())
+            {
+                await ResumeOldARelease.Task.WaitAsync(ct);
+                ct.ThrowIfCancellationRequested();
+            }
+
             lock (gate)
             {
-                Require(ct.CanBeCanceled, "Release must have a bounded cleanup token.");
-                calls.Add(new("release", lease.Tenant, lease.LeaseId, lease.Records.Single().Receipt.ReceiptId));
-                Require(HasFence(lease), "Release must hold the exact live tenant fence.");
-                fences.Remove(lease.Tenant);
+                if (pauseFirstReleaseA)
+                    calls.Add(new("release-attempt", tenant, lease.LeaseId, receipt));
+                if (!HasFence(lease))
+                {
+                    Require(pauseFirstReleaseA, "Release must hold the exact live tenant fence.");
+                    return;
+                }
+
+                fences.Remove(tenant);
+                calls.Add(new("release", tenant, lease.LeaseId, receipt));
             }
-            return ValueTask.CompletedTask;
         }
 
         private bool HasFence(TenantChangeAuditOutboxLease lease)
-            => fences.TryGetValue(lease.Tenant, out var fence) && fence == lease.LeaseId;
+            => fences.TryGetValue(lease.Tenant, out var current) && current.LeaseId == lease.LeaseId;
     }
 }

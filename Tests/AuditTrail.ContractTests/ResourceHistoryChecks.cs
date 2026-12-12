@@ -296,6 +296,86 @@ static class ResourceHistoryChecks
                 await h.Run(async c => { var row = (await reader.ReadAsync(c, Query(kind: selection.Item2, resource: selection.Item3))).Entries.Single(); Require(row.Receipt.Tenant.Value == selection.Item1 && row.Receipt.ResourceKind == selection.Item2 && row.Receipt.ResourceId == selection.Item3 && row.Receipt.ReceiptId == Keys[0]); }, selection.Item1);
             Require(s.Calls == 5 && s.Requests.Select(r => (r.Tenant.Value, r.Query.ResourceKind, r.Query.ResourceId)).Distinct().Count() == 5);
         });
+        await check("resource history rejects an expired tenant before provider access while another tenant reads the same ID", async () =>
+        {
+            var tenantA = new TenantId("A");
+            var tenantB = new TenantId("B");
+            var query = Query();
+            var receiptId = Keys[0];
+            var timeout = TimeSpan.FromSeconds(5);
+            var scopeA = new Harness();
+            var scopeB = new Harness();
+            var enteredB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var finishB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            TenantChangeAuditResourcePage Seed(TenantId tenant, string title)
+            {
+                var row = Row(receiptId, tenant.Value, query.ResourceKind, query.ResourceId);
+                return new([new TenantChangeAuditRecord(row.Receipt, row.RecordedAtUtc, row.Mode,
+                    [new("title", TenantChangeValue.Text("old"), TenantChangeValue.Text(title))])]);
+            }
+
+            var pages = new Dictionary<TenantId, TenantChangeAuditResourcePage>
+            {
+                [tenantA] = Seed(tenantA, "A title"),
+                [tenantB] = Seed(tenantB, "B title"),
+            };
+            var source = new Source
+            {
+                Hook = async (tenant, _, token) =>
+                {
+                    if (tenant.Equals(tenantB))
+                    {
+                        enteredB.TrySetResult();
+                        await finishB.Task.WaitAsync(token);
+                    }
+                    return pages[tenant];
+                },
+            };
+            var reader = new TenantChangeAuditResourceHistoryReader(source, Policy());
+
+            void RequireRow(TenantChangeAuditResourcePage page, TenantId tenant, string title)
+            {
+                var entry = page.Entries.Single();
+                Require(entry.Receipt.Tenant.Equals(tenant) && entry.Receipt.ReceiptId == receiptId &&
+                    entry.Receipt.ResourceKind == query.ResourceKind && entry.Receipt.ResourceId == query.ResourceId &&
+                    entry.Fields.Single().After.TextValue == title);
+            }
+
+            var readingB = scopeB.Run(async context =>
+            {
+                RequireRow(await reader.ReadAsync(context, query), tenantB, "B title");
+            }, tenantB.Value);
+            try
+            {
+                if (await Task.WhenAny(enteredB.Task, readingB).WaitAsync(timeout) == readingB)
+                    await readingB;
+                Require(enteredB.Task.IsCompletedSuccessfully && !readingB.IsCompleted);
+
+                await scopeA.Run(async context =>
+                {
+                    scopeA.Clock.Advance();
+                    await Throws<TenantAccessDeniedException>(() => reader.ReadAsync(context, query).AsTask());
+                }, tenantA.Value);
+
+                var requests = source.Requests.ToArray();
+                Require(source.Calls == 1 && requests.Length == 1 && requests[0].Tenant.Equals(tenantB) &&
+                    ReferenceEquals(requests[0].Query, query) && !readingB.IsCompleted);
+            }
+            finally
+            {
+                finishB.TrySetResult();
+                await readingB.WaitAsync(timeout);
+            }
+
+            await new Harness().Run(async context =>
+            {
+                RequireRow(await reader.ReadAsync(context, query), tenantA, "A title");
+            }, tenantA.Value);
+            Require(source.Calls == 2 &&
+                source.Requests.Select(request => request.Tenant).SequenceEqual([tenantB, tenantA]) &&
+                source.Requests.All(request => ReferenceEquals(request.Query, query)));
+        });
         await check("resource history eight independently scheduled queries share only live checked scope", async () =>
         {
             var h = new Harness(); var s = new Source(); var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); var calls = 0;
