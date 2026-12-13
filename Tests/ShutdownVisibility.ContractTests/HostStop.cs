@@ -98,12 +98,73 @@ static class HostStop
             await stopping.WaitAsync(LaneS.Watchdog);
             LaneS.Require(f.BridgeCalls - bridgeCalls == (late == "no-response" ? 0 : 1), "stop-admission",
                 "Only a late request answered by the budget may have reached the bridge.");
-            RequireOneSuccess(f);
+            RequireSuccesses(f);
             f.MarkCounted();
         }
         f.RequireNothingAfterCounting();
         return $"late request={late}; worker dispatch={CapacityCode}; recipe stop after server wait; held=200; " +
             "completions=success:1; histogram=success:1";
+    }
+
+    /// <summary>Keep one real GraphQL request active across ApplicationStopping and probe the shared budget directly.</summary>
+    public static async Task<string> GraphQLAdmissionClosesAtStoppingAsync(HostDrain drain)
+    {
+        var f = await LaneSFixture.StartAsync(new(Capacity: 2, HoldCleanup: false, SinkCapacity: 4, WithCallback: true,
+            HostDrain: drain));
+        bool admissionClosed;
+        await using (f)
+        {
+            var applicationStopping = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = f.ApplicationStopping.Register(() => applicationStopping.TrySetResult());
+            var held = f.PostGraphQLAsync(("held", 4)); // Released explicitly after the admission probe.
+            Task? stopping = null;
+            try
+            {
+                await f.WaitEnteredAsync(1);
+                stopping = f.StopHostAsync();
+                await applicationStopping.Task.WaitAsync(LaneS.Watchdog);
+                var duringStop = f.Budget.GetSnapshot();
+                admissionClosed = duringStop.IsAdmissionClosed;
+                LaneS.Require(duringStop.ActiveOperations == 1 && !held.IsCompleted && !stopping.IsCompleted
+                    && f.HandlerEntries == 1 && f.Sink.Accepted == 0 && f.Metrics.DispatchCount == 0,
+                    "graphql-stop-held", "Expected exactly one held GraphQL field during ApplicationStopping.");
+
+                var probe = await f.DispatchDirectAsync(20).AsTask().WaitAsync(LaneS.Watchdog);
+                if (drain == HostDrain.None)
+                {
+                    LaneS.Require(!admissionClosed && probe.IsSuccess && f.HandlerEntries == 2,
+                        "graphql-open-probe", "Without the drain recipe the direct probe must reach its handler and succeed.");
+                }
+                else
+                {
+                    LaneS.Require(admissionClosed && !probe.IsSuccess && probe.Error!.Code == CapacityCode
+                        && f.HandlerEntries == 1, "graphql-stop-admission",
+                        "The drain recipe must reject the direct probe before it reaches its handler.");
+                }
+
+                var probeCount = drain == HostDrain.None ? 1 : 0;
+                LaneS.Require(f.Sink.Accepted == probeCount && f.Metrics.DispatchCount == probeCount
+                    && f.Budget.GetSnapshot().ActiveOperations == 1,
+                    "graphql-stop-probe-counts", "Only the admitted probe can add telemetry before the held field finishes.");
+            }
+            finally
+            {
+                f.NonCooperativeRelease.TrySetResult();
+                if (stopping is not null) await stopping.WaitAsync(LaneS.Watchdog);
+            }
+
+            var response = await held.WaitAsync(LaneS.Watchdog);
+            LaneS.Require(response == (200, """{"data":{"held":{"id":4,"label":"ok"}}}""")
+                && f.BridgeCalls == 1, "graphql-stop-response",
+                $"Expected exactly one successful loopback GraphQL field; got {response.Status} and {response.Body}.");
+            RequireSuccesses(f, expected: drain == HostDrain.None ? 2 : 1, closed: admissionClosed);
+            f.MarkCounted();
+        }
+        f.RequireNothingAfterCounting();
+        LaneS.Require(admissionClosed, "graphql-stop-closed",
+            "The recipe-disabled host left admission open and the direct probe reached its handler.");
+        return $"ApplicationStopping observed; direct probe={CapacityCode} before handler; held GraphQL field=200; " +
+            "completions=success:1; histogram=success:1; active=0; drops=0";
     }
 
     /// <summary>With no HTTP request in flight, host stop returns only after an admitted worker-style unit's
@@ -128,7 +189,7 @@ static class HostStop
             atReturn = await f.HostDrainReturned.Task.WaitAsync(LaneS.Watchdog);
             LaneS.Require(atReturn == (1, 1, false), "drain-before-stop",
                 $"The recipe must return after one completion and one point, without timing out; got {atReturn}.");
-            RequireOneSuccess(f);
+            RequireSuccesses(f);
             f.MarkCounted();
         }
         f.RequireNothingAfterCounting();
@@ -161,7 +222,7 @@ static class HostStop
             f.NonCooperativeRelease.TrySetResult();
             LaneS.Require((await unit.WaitAsync(LaneS.Watchdog)).IsSuccess, "timeout-completion", "The released unit must succeed.");
             await f.Budget.DrainAsync().WaitAsync(LaneS.Watchdog);
-            RequireOneSuccess(f);
+            RequireSuccesses(f);
             f.MarkCounted();
             note = $"stop returned in {stopSeconds:F1} s with a {shutdownTimeout.TotalSeconds:F0} s timeout; " +
                 "atRecipeReturn=0/0 timedOut; after release: completions=success:1; histogram=success:1";
@@ -185,14 +246,14 @@ static class HostStop
         return true;
     }
 
-    private static void RequireOneSuccess(LaneSFixture f)
+    private static void RequireSuccesses(LaneSFixture f, int expected = 1, bool closed = true)
     {
         var records = f.Sink.Records();
-        LaneS.Require(f.Sink.Accepted == 1 && records.Count == 1 && records[0].Outcome == "success"
+        LaneS.Require(f.Sink.Accepted == expected && records.Count == expected && records.All(record => record.Outcome == "success")
             && f.Sink.Drops == 0 && f.Sink.Nulls == 0
-            && f.Metrics.DispatchCount == 1 && f.Metrics.DispatchOutcomes.All(outcome => outcome == "success")
-            && f.Budget.GetSnapshot() is { IsAdmissionClosed: true, ActiveOperations: 0 }, "stop-counts",
-            $"Expected one success completion and point with a closed, empty budget; got {f.Sink.Accepted} completions " +
+            && f.Metrics.DispatchCount == expected && f.Metrics.DispatchOutcomes.All(outcome => outcome == "success")
+            && f.Budget.GetSnapshot() is { ActiveOperations: 0 } snapshot && snapshot.IsAdmissionClosed == closed, "stop-counts",
+            $"Expected {expected} successful completions and points with zero active operations and admission closed={closed}; got {f.Sink.Accepted} completions " +
             $"and {f.Metrics.DispatchCount} points.");
     }
 
