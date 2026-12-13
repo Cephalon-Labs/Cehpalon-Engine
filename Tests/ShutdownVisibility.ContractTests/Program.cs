@@ -155,6 +155,10 @@ await Control("control-graphql-rollback-that-leaves-the-host-serving-fails-trans
     TransportRecovery.RecoveryOverHttpAsync(new(LeakHostOnRollback: true, GraphQL: true)));
 await Check("host-stop-recipe-closes-admission-and-admits-nothing-new-while-an-http-unit-finishes", async () =>
     await HostStop.AdmissionClosesAtStoppingAsync(HostDrain.Awaited));
+await Check("host-stop-recipe-closes-admission-while-a-graphql-field-finishes", async () =>
+    await HostStop.GraphQLAdmissionClosesAtStoppingAsync(HostDrain.Awaited));
+await Control("control-graphql-host-without-the-recipe-admits-the-direct-probe", "graphql-stop-closed", () =>
+    HostStop.GraphQLAdmissionClosesAtStoppingAsync(HostDrain.None));
 await Check("host-stop-recipe-returns-only-after-an-admitted-worker-unit-is-visible", async () =>
     await HostStop.StopAwaitsAdmittedWorkerUnitAsync(HostDrain.Awaited));
 await Check("host-shutdown-timeout-ends-the-recipe-wait-without-faulting-stop-and-the-unit-completes-once", async () =>
@@ -183,7 +187,7 @@ var report = new
         "Cold dispatch histogram publication is exercised over HTTP and single-field GraphQL documents only, not multi-field documents or other transports. The drain rows use a primed instrument.",
         "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
         "The lifecycle recovery row dispatches in process; the transport recovery rows cover one loopback entry module serving HTTP or single-field GraphQL only (no Worker or other transport). Both read budget state by snapshot, not by gauges.",
-        "Host-stop drain is shown for the README recipe on a loopback WebApplication only; other hosts, Worker and GraphQL during stop are not covered.",
+        "Host-stop drain is shown for the README recipe on a loopback WebApplication only. The single-field GraphQL row covers transport and admission. The existing direct-dispatch row checks worker drain ordering.",
         "The Lane S drain rows still call DrainAsync directly."
     },
     passed = checks.Count - failed,
@@ -803,7 +807,7 @@ sealed class LaneSFixture : IAsyncDisposable
     private readonly Meter budgetMeter;
     private WebApplication? app;
     private HttpClient? client;
-    private int bridgeCalls, observerFaulted;
+    private int bridgeCalls, handlerEntries, observerFaulted;
     private (int Completions, int Points)? counted;
     private string? afterCounting = "The check never marked its counts.";
 
@@ -853,6 +857,8 @@ sealed class LaneSFixture : IAsyncDisposable
     public TaskCompletionSource CleanupRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public TaskCompletionSource NonCooperativeRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int BridgeCalls => Volatile.Read(ref bridgeCalls);
+    public int HandlerEntries => Volatile.Read(ref handlerEntries);
+    public CancellationToken ApplicationStopping => app!.Lifetime.ApplicationStopping;
     /// <summary>Completion and point counts when the host-stop recipe returned, and whether its wait timed out.</summary>
     public TaskCompletionSource<(int Completions, int Points, bool TimedOut)> HostDrainReturned { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1015,6 +1021,7 @@ sealed class LaneSFixture : IAsyncDisposable
     {
         public async ValueTask<OperationResult<Response>> HandleAsync(Request request, OperationContext context, CancellationToken token)
         {
+            Interlocked.Increment(ref fixture.handlerEntries);
             switch (request.Id % 10)
             {
                 case 1:

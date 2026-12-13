@@ -52,7 +52,7 @@ paths separately from the primed drain rows.
 
 ## Host-stop recipe
 
-Three rows run the host recipe documented in the HTTP adapter README
+Four rows run the host recipe documented in the HTTP adapter README
 (`DrainOnHostStop` in `HostStop.cs`) on a loopback `WebApplication`, each with a
 fresh host, budget, sink and listener.
 
@@ -64,6 +64,14 @@ fresh host, budget, sink and listener.
   not complete, and the recipe's `StopAsync` has not begun, while the server
   still waits for the held request. After release the unit returns 200, with
   exactly one success completion and one point.
+- **GraphQL at stopping.** One loopback GraphQL field remains admitted at
+  capacity two when `ApplicationStopping` fires. The recipe rejects a direct
+  probe with `operation.capacity_exceeded` before handler entry. After release,
+  the field returns the expected GraphQL data and adds one success completion
+  and one dispatch histogram point. The ending budget has zero active
+  operations and the sink has zero drops. With the recipe disabled, the probe
+  reaches its handler and adds its own observations before the field is
+  released. The same admission assertion then fails at `graphql-stop-closed`.
 - **Worker unit visible before stop returns.** With no request in flight, a
   worker-style unit is admitted and held, and the host starts to stop. The
   recipe must return only after one completion and one histogram point exist.
@@ -156,7 +164,8 @@ occurs once in the check it targets.
    - starting the lifecycle listener after the faulting activation (`lifecycle`);
    - a bridge that lets an observer failure change the transport result
      (`isolation`);
-   - a host without the recipe (`stop-closed`);
+   - a host without the recipe (`stop-closed` for HTTP, `graphql-stop-closed`
+     for the GraphQL fixture after verifying the direct probe reached its handler);
    - concurrent service stop (`server-first`);
    - a rollback that leaves the first HTTP host serving (`transport-rollback`),
      and the same over GraphQL. Each control first requires the leaked host's
@@ -175,5 +184,7 @@ These checks prove visibility on fixture hosts and loopback only. They do not
 prove export, durability, delivery to any backend, timing overhead or
 production readiness. The Lane S drain rows still call `DrainAsync` themselves;
 the host-stop rows cover the documented recipe on a loopback `WebApplication`
-only, not other hosts, Worker hosting or GraphQL during stop. The 10 s rows make
-one run take about 45 s.
+only. The single-field GraphQL row covers transport and admission during stop.
+The direct-dispatch row is the separate evidence for recipe wait ordering
+(Engine PR #81). Other hosts and Worker hosting are outside this fixture. The
+10 s rows make one run take about 45 s.
