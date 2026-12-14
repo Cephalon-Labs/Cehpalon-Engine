@@ -148,7 +148,7 @@ public static class CliApplication
         if (profile == SmallApiTemplateFiles.Profile && !SmallApiTemplateFiles.Supported(plan))
         {
             Write(error, new { success = false, code = "config.capability",
-                message = "The small-api profile supports only host, API and GraphQL activation; disable unsupported capabilities.",
+                message = "The small-api profile supports only host, API, GraphQL and JSON-RPC activation; disable unsupported capabilities.",
                 unsupported = SmallApiTemplateFiles.UnsupportedModuleIds(plan),
                 supported = SmallApiTemplateFiles.SupportedModuleIds });
             return 2;

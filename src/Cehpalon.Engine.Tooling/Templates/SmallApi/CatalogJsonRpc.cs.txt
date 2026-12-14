@@ -1,0 +1,244 @@
+using System.Buffers;
+using System.Text;
+using System.Text.Json;
+using Cehpalon.Engine.Core;
+using Cehpalon.Engine.Transports.Http;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.Net.Http.Headers;
+
+namespace PortableConsumers.Generated;
+
+// Deliberately bound to one fixture operation, not the generated registry's operation names.
+internal static class CatalogJsonRpc
+{
+    internal const string Path = "/jsonrpc";
+    private const string Method = "catalog.get";
+    private static readonly UTF8Encoding Utf8 = new(false, true);
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly RpcError ParseError = new(-32700, "Parse error");
+    private static readonly RpcError InvalidRequest = new(-32600, "Invalid Request");
+    private static readonly RpcError MethodNotFound = new(-32601, "Method not found");
+    private static readonly RpcError InvalidParams = new(-32602, "Invalid params");
+    private static readonly RpcError InternalError = new(-32603, "Internal error");
+
+    internal static async Task ExecuteAsync(HttpContext http)
+    {
+        var token = http.RequestAborted;
+        token.ThrowIfCancellationRequested();
+        if (!http.User.Identities.Any(identity => identity.IsAuthenticated))
+        {
+            await http.ChallengeAsync();
+            return;
+        }
+
+        var request = http.Request;
+        if (!MediaTypeHeaderValue.TryParse(request.ContentType, out var media)
+            || !media.MediaType.Equals("application/json", StringComparison.OrdinalIgnoreCase)
+            || (media.Charset.HasValue && !media.Charset.Equals("utf-8", StringComparison.OrdinalIgnoreCase))
+            || request.Headers.ContentEncoding.Count != 0)
+        {
+            http.Response.StatusCode = StatusCodes.Status415UnsupportedMediaType;
+            return;
+        }
+
+        var maximum = OperationHttpAdapter.MaximumBodyBytes;
+        if (request.ContentLength > maximum)
+        {
+            http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            return;
+        }
+
+        var body = new byte[maximum + 1];
+        var length = await request.Body.ReadAtLeastAsync(body, body.Length, false, token);
+        token.ThrowIfCancellationRequested();
+        if (length > maximum)
+        {
+            http.Response.StatusCode = StatusCodes.Status413PayloadTooLarge;
+            return;
+        }
+
+        using var document = Parse(body.AsMemory(0, length));
+        if (document is null)
+        {
+            await WriteAsync(http, default, null, ParseError, token);
+            return;
+        }
+
+        if (!TryEnvelope(document.RootElement, out var id, out var method, out var parameters))
+        {
+            await WriteAsync(http, id, null, InvalidRequest, token);
+            return;
+        }
+
+        Item? item = null;
+        RpcError? error;
+        if (!string.Equals(method, Method, StringComparison.Ordinal))
+            error = MethodNotFound;
+        else if (!TryBind(parameters, out var input) || Bindings.Get.Validate(input) is not null)
+            error = InvalidParams;
+        else
+        {
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                var dispatcher = http.RequestServices.GetRequiredService<ITransportOperationDispatcher>();
+                var correlation = http.TraceIdentifier;
+                if (string.IsNullOrWhiteSpace(correlation) || correlation.Length > 256)
+                    correlation = Guid.NewGuid().ToString("N");
+                var result = await dispatcher.DispatchAsync<GetItem, Item>(http, Bindings.Get.OperationId, input,
+                    new OperationContext(correlation), token);
+                item = result.IsSuccess ? result.Value : null;
+                error = result.IsSuccess ? null : MapError(result.Error.Code);
+            }
+            catch (Exception)
+            {
+                token.ThrowIfCancellationRequested();
+                error = InternalError;
+            }
+        }
+
+        token.ThrowIfCancellationRequested();
+        if (id.ValueKind == JsonValueKind.Undefined)
+            http.Response.StatusCode = StatusCodes.Status204NoContent;
+        else
+            await WriteAsync(http, id, item, error, token);
+    }
+
+    private static JsonDocument? Parse(ReadOnlyMemory<byte> body)
+    {
+        try
+        {
+            // JsonDocument decodes string values lazily. Reject invalid UTF-8 even in unused members.
+            _ = Utf8.GetCharCount(body.Span);
+            return JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 32 });
+        }
+        catch (Exception error) when (error is JsonException or DecoderFallbackException)
+        {
+            return null;
+        }
+    }
+
+    private static bool TryEnvelope(JsonElement root, out JsonElement id, out string? method, out JsonElement parameters)
+    {
+        id = parameters = default;
+        method = null;
+        if (root.ValueKind != JsonValueKind.Object)
+            return false;
+
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        var valid = true;
+        string? version = null;
+        foreach (var property in root.EnumerateObject())
+        {
+            string name;
+            try { name = property.Name; }
+            catch (InvalidOperationException) { valid = false; continue; }
+
+            if (!names.Add(name))
+            {
+                if (name == "id") id = default;
+                valid = false;
+                continue;
+            }
+
+            switch (name)
+            {
+                case "jsonrpc": version = ReadString(property.Value); break;
+                case "method": method = ReadString(property.Value); break;
+                case "params": parameters = property.Value; break;
+                case "id":
+                    if (property.Value.ValueKind is JsonValueKind.Null or JsonValueKind.Number
+                        || ReadString(property.Value) is not null)
+                        id = property.Value;
+                    else
+                        valid = false;
+                    break;
+            }
+        }
+
+        return valid && version == "2.0" && method is not null;
+    }
+
+    private static bool TryBind(JsonElement parameters, out GetItem input)
+    {
+        input = null!;
+        if (parameters.ValueKind != JsonValueKind.Object)
+            return false;
+
+        string? tenant = null;
+        int? id = null;
+        try
+        {
+            foreach (var property in parameters.EnumerateObject())
+            {
+                switch (property.Name)
+                {
+                    case "tenant" when tenant is null && ReadString(property.Value) is { } value:
+                        tenant = value;
+                        break;
+                    case "id" when id is null && property.Value.ValueKind == JsonValueKind.Number
+                        && property.Value.TryGetInt32(out var integer):
+                        id = integer;
+                        break;
+                    default:
+                        return false;
+                }
+            }
+        }
+        catch (InvalidOperationException) { return false; }
+
+        if (tenant is null || id is null)
+            return false;
+        input = new GetItem(tenant, id.Value);
+        return true;
+    }
+
+    private static string? ReadString(JsonElement element)
+    {
+        if (element.ValueKind != JsonValueKind.String)
+            return null;
+        try { return element.GetString(); }
+        catch (InvalidOperationException) { return null; }
+    }
+
+    private static RpcError MapError(string code) => code switch
+    {
+        OperationDeadline.DeadlineExceededCode => new(-32001, "The operation deadline expired."),
+        TransportErrors.AccessDeniedCode => new(-32002, "Access denied."),
+        OperationConcurrencyBudget.CapacityExceededCode => new(-32003, "Operation capacity is temporarily unavailable."),
+        _ => InternalError
+    };
+
+    private static async Task WriteAsync(HttpContext http, JsonElement id, Item? item, RpcError? error, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var body = new ArrayBufferWriter<byte>();
+        using (var writer = new Utf8JsonWriter(body))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("jsonrpc", "2.0");
+            writer.WritePropertyName("id");
+            if (id.ValueKind == JsonValueKind.Undefined) writer.WriteNullValue();
+            else id.WriteTo(writer);
+            if (error is null)
+            {
+                writer.WritePropertyName("result");
+                JsonSerializer.Serialize(writer, item, Json);
+            }
+            else
+            {
+                writer.WriteStartObject("error");
+                writer.WriteNumber("code", error.Code);
+                writer.WriteString("message", error.Message);
+                writer.WriteEndObject();
+            }
+            writer.WriteEndObject();
+        }
+        token.ThrowIfCancellationRequested();
+        http.Response.StatusCode = StatusCodes.Status200OK;
+        http.Response.ContentType = "application/json; charset=utf-8";
+        await http.Response.Body.WriteAsync(body.WrittenMemory, token);
+    }
+
+    private sealed record RpcError(int Code, string Message);
+}

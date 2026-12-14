@@ -1,0 +1,520 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Security.Claims;
+using System.Text;
+using System.Text.Json;
+using Cehpalon.Engine.Core;
+
+namespace PortableConsumers.Generated;
+
+internal static class JsonRpcSelfTest
+{
+    private static readonly TimeSpan Wait = TimeSpan.FromSeconds(5);
+    private const string Parameters = """{"tenant":"tenant-a","id":7}""";
+
+    public static async Task<int> Run(string output)
+    {
+        output = Path.GetFullPath(output);
+        if (File.Exists(output)) throw new IOException("Use a new report path.");
+        var checks = new List<CheckResult>();
+        using var tls = new TlsFixture();
+        using var jwt = new JwtFixture();
+
+        async Task Check(string name, Func<Task> test)
+        {
+            try
+            {
+                await test();
+                checks.Add(new(name, true, null));
+            }
+            catch (AssertionException failure)
+            {
+                checks.Add(new(name, false, failure.Message));
+            }
+            catch (Exception failure)
+            {
+                checks.Add(new(name, false, failure.GetType().Name));
+            }
+        }
+
+        await Check("disabled does not activate or map JSON-RPC", async () =>
+        {
+            await using var off = new FixtureHost();
+            await off.Start(FixtureHost.Config(false, false), tls, jwt);
+            Require(off.Application is null && off.Counters.JsonRpcFactories == 0 && off.Counters.Endpoints == 0,
+                "Disabled host activated.");
+
+            await using var api = new FixtureHost();
+            await api.Start(FixtureHost.Config(true, false), tls, jwt);
+            api.Store.TrackRpcCalls = true;
+            using var client = tls.Client(api.Address);
+            var reply = await Send(client, Call(), jwt.Token());
+            Require(reply.Status == HttpStatusCode.NotFound && api.Counters.JsonRpcFactories == 0 &&
+                api.Store.Dispatches == 0, "HTTP-only config exposed JSON-RPC.");
+        });
+
+        await using (var host = new FixtureHost())
+        {
+            await host.Start(FixtureHost.Config(true, true, jsonrpc: true), tls, jwt);
+            using var client = tls.Client(host.Address);
+            var alice = jwt.Token();
+            var store = host.Store;
+            store.TrackRpcCalls = true;
+
+            await Check("explicit opt-in, existing HTTP and GraphQL parity, typed single dispatch and ids", async () =>
+            {
+                Require(host.Counters.JsonRpcFactories == 1 && store.Dispatches == 0 && store.Work == 0,
+                    "Endpoint mapping dispatched or failed to activate exactly once.");
+                var http = await Send(client, Parameters, alice, "/api/catalog/get");
+                var graphql = await Send(client,
+                    """{"query":"query ($input: GetItemInput!) { catalogItem(input: $input) { tenant id label revision amountMinorUnits } }","variables":{"input":{"tenant":"tenant-a","id":7}}}""",
+                    alice, "/graphql");
+                Require(http.Status == HttpStatusCode.OK && graphql.Status == HttpStatusCode.OK,
+                    "Reference HTTP/GraphQL call failed.");
+                var item = http.Json.Deserialize<Item>(JsonSerializerOptions.Web);
+                Require(item == new Item("tenant-a", 7, "item-00007", 0, 119) &&
+                    graphql.Json.GetProperty("data").GetProperty("catalogItem").Deserialize<Item>(JsonSerializerOptions.Web) == item,
+                    "Reference HTTP/GraphQL values differ.");
+
+                foreach (var id in new[] { "\"r1\"", "\"literal\\u002Did\"", "900719925474099312345", "-17.25e+20", "null" })
+                {
+                    var before = Count(store);
+                    var reply = await Send(client, Call(id: id), alice);
+                    var root = Envelope(reply, id, "result");
+                    Require(root.GetProperty("result").Deserialize<Item>(JsonSerializerOptions.Web) == item,
+                        "RPC Item differs from protected HTTP/GraphQL.");
+                    Require(Count(store) == before with
+                    {
+                        Dispatches = before.Dispatches + 1, Factories = before.Factories + 1,
+                        Gets = before.Gets + 1, Reads = before.Reads + 1, Disposals = before.Disposals + 1
+                    }, "A successful RPC call did unexpected work.");
+                }
+            });
+
+            await Check("malformed request is not a notification", async () =>
+            {
+                var before = Count(store);
+                foreach (var body in new[] { "", "{", "{} {}", """{"jsonrpc":"2.0",}""" })
+                    Error(await Send(client, body, alice), "null", -32700, "Parse error");
+                foreach (var body in new[]
+                {
+                    "[]", "null", "{}", """{"jsonrpc":"1.0","method":"catalog.get"}""",
+                    """{"jsonrpc":"2.0","method":7}""",
+                    """{"jsonrpc":"2.0","jsonrpc":"2.0","method":"catalog.get"}""",
+                    """{"jsonrpc":"2.0","method":"catalog.get","method":"catalog.list"}""",
+                    """{"jsonrpc":"2.0","method":"catalog.get","id":1,"id":2}""",
+                    Call(id: "true"), Call(id: "{}"), Call(id: "[]"), Call(id: "\"\\uD800\"")
+                })
+                    Error(await Send(client, body, alice), "null", -32600, "Invalid Request");
+                Require(Count(store) == before, "Malformed request dispatched.");
+            });
+
+            await Check("invalid named params and method allowlist reject before the dispatcher", async () =>
+            {
+                var before = Count(store);
+                foreach (var parameters in new string?[]
+                {
+                    null, "null", """["tenant-a",7]""", "{}", """{"tenant":"tenant-a"}""",
+                    """{"tenant":"tenant-a","id":"7"}""", """{"tenant":"tenant-a","id":0}""",
+                    """{"tenant":"tenant-a","id":7.5}""", """{"tenant":"tenant-a","id":2147483648}""",
+                    """{"tenant":"tenant-a","id":7,"extra":1}""", """{"Tenant":"tenant-a","id":7}""",
+                    """{"tenant":"tenant-a","id":7,"id":8}""", """{"tenant":"tenant-a","tenant":"tenant-b","id":7}""",
+                    """{"tenant":"\uD800","id":7}""", """{"tenant":"tenant-c","id":7}"""
+                })
+                    Error(await Send(client, Call(parameters: parameters), alice), "\"r1\"", -32602, "Invalid params");
+                foreach (var method in new[] { "catalog.list", "catalog.set", "Catalog.Get", "catalog.get ", "rpc.unknown" })
+                    Error(await Send(client, Call(method: method), alice), "\"r1\"", -32601, "Method not found");
+                Require(Count(store) == before, "An invalid binding or unsupported method dispatched.");
+            });
+
+            await Check("notifications suppress successful and failed RPC replies", async () =>
+            {
+                var before = Count(store);
+                var success = await Send(client, Call(id: null), alice);
+                Require(success.Status == HttpStatusCode.NoContent && success.Body.Length == 0 &&
+                    store.Dispatches == before.Dispatches + 1 && store.GetCalls == before.Gets + 1 &&
+                    store.Reads == before.Reads + 1 && store.Disposals == before.Disposals + 1,
+                    "Successful notification returned a body or did not finish exactly once.");
+                before = Count(store);
+                foreach (var body in new[] { Call(id: null, method: "catalog.set"), Call(id: null, parameters: "[]") })
+                {
+                    var rejected = await Send(client, body, alice);
+                    Require(rejected.Status == HttpStatusCode.NoContent && rejected.Body.Length == 0, "Rejected notification returned a body.");
+                }
+                Require(Count(store) == before, "Rejected notification dispatched.");
+
+                var denied = await Send(client, Call(id: null, parameters: """{"tenant":"tenant-b","id":7}"""), alice);
+                Require(denied.Status == HttpStatusCode.NoContent && denied.Body.Length == 0 &&
+                    Count(store) == before with { Dispatches = before.Dispatches + 1 },
+                    "Denied notification replied or reached a handler.");
+
+                before = Count(store);
+                var faulted = await Send(client, Call(id: null, parameters: """{"tenant":"tenant-a","id":10001}"""), alice);
+                Require(faulted.Status == HttpStatusCode.NoContent && faulted.Body.Length == 0 &&
+                    store.GetCalls == before.Gets + 1 && store.Disposals == before.Disposals + 1,
+                    "Business failure notification exposed a reply or skipped disposal.");
+            });
+
+            await Check("host challenge precedes body parsing; caller metadata cannot grant authority", async () =>
+            {
+                var before = Count(store);
+                using var other = new JwtFixture();
+                foreach (var token in new[] { null, other.Token(), jwt.Token(expired: true) })
+                {
+                    var rejected = await Send(client, "{", token);
+                    Require(rejected.Status == HttpStatusCode.Unauthorized && rejected.BearerChallenge &&
+                        !rejected.Body.Contains("jsonrpc", StringComparison.Ordinal), "Missing host authentication challenge.");
+                }
+                Require(Count(store) == before, "Unauthenticated request dispatched.");
+
+                Error(await Send(client, Call(parameters: """{"tenant":"tenant-b","id":7}"""), alice),
+                    "\"r1\"", -32002, "Access denied.");
+                Require(Count(store) == before with { Dispatches = before.Dispatches + 1 },
+                    "Forged tenant metadata reached a handler.");
+
+                foreach (var deny in new Action<bool>[] { value => store.Revoked = value, value => store.WrongOwner = value,
+                    value => store.MissingPolicy = value })
+                {
+                    before = Count(store);
+                    deny(true);
+                    try
+                    {
+                        Error(await Send(client, Call(), alice), "\"r1\"", -32002, "Access denied.");
+                        Require(Count(store) == before with { Dispatches = before.Dispatches + 1 },
+                            "Fresh authority failure reached a handler.");
+                    }
+                    finally { deny(false); }
+                }
+
+                var bob = Envelope(await Send(client, Call(parameters: """{"tenant":"tenant-b","id":7}"""), jwt.Token("bob")),
+                    "\"r1\"", "result");
+                Require(bob.GetProperty("result").GetProperty("tenant").GetString() == "tenant-b",
+                    "Authorized tenant-b result differs.");
+            });
+
+            await Check("HTTP request size, media type and method stay bounded", async () =>
+            {
+                var before = Count(store);
+                var oversized = Call() + new string(' ', 16 * 1024);
+                Require((await Send(client, oversized, alice)).Status == HttpStatusCode.RequestEntityTooLarge, "Oversize body was not rejected.");
+                Require((await Send(client, oversized, alice, chunked: true)).Status == HttpStatusCode.RequestEntityTooLarge,
+                    "Oversize streamed body was not rejected.");
+                Require((await Send(client, Call(), alice, mediaType: "text/plain")).Status == HttpStatusCode.UnsupportedMediaType,
+                    "Unsupported media type was not rejected.");
+                using var request = new HttpRequestMessage(HttpMethod.Get, "/jsonrpc");
+                request.Headers.Authorization = new("Bearer", alice);
+                using var response = await client.SendAsync(request);
+                Require(response.StatusCode == HttpStatusCode.MethodNotAllowed && Count(store) == before,
+                    "Non-POST request matched or rejected HTTP input dispatched.");
+            });
+
+            await Check("unmapped result and cleanup fault are redacted", async () =>
+            {
+                Error(await Send(client, Call(parameters: """{"tenant":"tenant-a","id":10001}"""), alice),
+                    "\"r1\"", -32603, "Internal error");
+                store.ReadDisposalFailure = new InvalidOperationException("fixture-private-cleanup");
+                var before = Count(store);
+                try
+                {
+                    Error(await Send(client, Call(), alice), "\"r1\"", -32603, "Internal error");
+                    Require(store.Disposals == before.Disposals + 1, "Faulting cleanup did not run.");
+                }
+                finally { store.ReadDisposalFailure = null; }
+            });
+
+            await Check("pre-cancelled caller skips handler and writes no reply", async () =>
+            {
+                using var cancel = new CancellationTokenSource();
+                cancel.Cancel();
+                using var scope = host.Application!.Services.CreateScope();
+                using var request = new MemoryStream(Encoding.UTF8.GetBytes(Call()));
+                using var response = new MemoryStream();
+                var context = DirectContext(scope.ServiceProvider, request, response, alice, cancel.Token);
+                var before = Count(store);
+                await Canceled(CatalogJsonRpc.ExecuteAsync(context));
+                Require(Count(store) == before && NoWrite(context, response), "Pre-cancelled caller dispatched or received bytes.");
+            });
+
+            await Check("real loopback abort reaches in-flight handler and completes cleanup", async () =>
+            {
+                ResetReadGates(store);
+                using var cancel = new CancellationTokenSource();
+                var before = Count(store);
+                var pending = Send(client, Call(), alice, cancellationToken: cancel.Token);
+                try
+                {
+                    await store.ReadEntered!.Task.WaitAsync(Wait);
+                    cancel.Cancel();
+                    await Canceled(pending);
+                    await store.ReadCanceled!.Task.WaitAsync(Wait);
+                    await store.ReadCleanupEntered!.Task.WaitAsync(Wait);
+                    store.ReadCleanupRelease!.TrySetResult();
+                    await Until(() => Volatile.Read(ref store.Disposals) == before.Disposals + 1);
+                    Require(store.Reads == before.Reads && store.Writes == before.Writes,
+                        "Aborted call performed catalog work.");
+                }
+                finally
+                {
+                    cancel.Cancel();
+                    ReleaseReadGates(store);
+                }
+            });
+        }
+
+        await Check("existing subject admission policy precedes RPC dispatch", async () =>
+        {
+            await using var host = new FixtureHost();
+            await host.Start(FixtureHost.Config(false, false, jsonrpc: true), tls, jwt, requestsPerMinutePerSubject: 1);
+            host.Store.TrackRpcCalls = true;
+            using var client = tls.Client(host.Address);
+            var alice = jwt.Token();
+            Envelope(await Send(client, Call(), alice), "\"r1\"", "result");
+            var before = Count(host.Store);
+            var blocked = await Send(client, Call(), alice);
+            Require(blocked.Status == HttpStatusCode.TooManyRequests && Count(host.Store) == before,
+                "Subject rate limit did not reject before dispatch.");
+        });
+
+        await Check("capacity exhaustion reports a redacted error and leaves the holder alone", async () =>
+        {
+            await using var host = new FixtureHost();
+            await host.Start(FixtureHost.Config(false, false, jsonrpc: true), tls, jwt, maximumConcurrentOperations: 1);
+            using var client = tls.Client(host.Address);
+            var alice = jwt.Token();
+            var store = host.Store;
+            store.TrackRpcCalls = true;
+            store.ReadEntered = CatalogStore.NewSignal();
+            store.ReadRelease = CatalogStore.NewSignal();
+            var holder = Send(client, Call(id: "\"holder\""), alice);
+            try
+            {
+                await store.ReadEntered.Task.WaitAsync(Wait);
+                var before = Count(store);
+                Error(await Send(client, Call(), alice), "\"r1\"", -32003, "Operation capacity is temporarily unavailable.");
+                Require(Count(store) == before with { Dispatches = before.Dispatches + 1 } &&
+                    host.CapacitySnapshot?.ActiveOperations == 1 && !holder.IsCompleted, "Capacity rejection touched the handler or holder.");
+            }
+            finally { store.ReadRelease.TrySetResult(); }
+            Envelope(await holder.WaitAsync(Wait), "\"holder\"", "result");
+            Require(host.CapacitySnapshot?.ActiveOperations == 0 && store.GetCalls == 1 && store.Disposals == 1,
+                "Capacity holder did not finish or release its permit.");
+        });
+
+        await Check("an unrelated timeout under the configured deadline is redacted", async () =>
+        {
+            await using var host = new FixtureHost();
+            await host.Start(FixtureHost.Config(false, false, jsonrpc: true), tls, jwt,
+                operationDeadline: new OperationDeadline(TimeSpan.FromSeconds(1), new ManualDeadline()));
+            using var client = tls.Client(host.Address);
+            host.Store.TrackRpcCalls = true;
+            host.Store.ReadFailure = new TimeoutException("fixture-private-timeout");
+            Error(await Send(client, Call(), jwt.Token()), "\"r1\"", -32603, "Internal error");
+            Require(host.Store.GetCalls == 1 && host.Store.Disposals == 1, "Unrelated timeout bypassed handler cleanup.");
+        });
+
+        foreach (var scenario in new[] { "deadline", "abort-during-expiry", "cleanup-fault-during-expiry" })
+        {
+            await Check(scenario + " awaits cleanup and preserves response precedence", async () =>
+            {
+                var clock = new ManualDeadline();
+                await using var host = new FixtureHost();
+                await host.Start(FixtureHost.Config(false, false, jsonrpc: true), tls, jwt, maximumConcurrentOperations: 1,
+                    operationDeadline: new OperationDeadline(TimeSpan.FromSeconds(1), clock));
+                var store = host.Store;
+                store.TrackRpcCalls = true;
+                ResetReadGates(store);
+                if (scenario == "cleanup-fault-during-expiry")
+                    store.ReadDisposalFailure = new InvalidOperationException("fixture-private-expired-cleanup");
+
+                using var client = tls.Client(host.Address);
+                using var cancel = new CancellationTokenSource();
+                using var scope = host.Application!.Services.CreateScope();
+                using var request = new MemoryStream(Encoding.UTF8.GetBytes(Call()));
+                using var response = new MemoryStream();
+                var alice = jwt.Token();
+                var context = DirectContext(scope.ServiceProvider, request, response, alice, cancel.Token);
+                var abort = scenario == "abort-during-expiry";
+                var direct = abort ? CatalogJsonRpc.ExecuteAsync(context) : null;
+                var wire = abort ? null : Send(client, Call(), alice);
+                Task pending = (Task?)direct ?? wire!;
+                try
+                {
+                    await store.ReadEntered!.Task.WaitAsync(Wait);
+                    clock.Expire();
+                    await store.ReadCanceled!.Task.WaitAsync(Wait);
+                    await store.ReadCleanupEntered!.Task.WaitAsync(Wait);
+                    Require(!pending.IsCompleted && host.CapacitySnapshot?.ActiveOperations == 1 && store.Disposals == 0,
+                        "Expiry completed or released capacity before cleanup.");
+                    if (abort) cancel.Cancel();
+                }
+                finally { ReleaseReadGates(store); }
+
+                if (abort)
+                {
+                    await Canceled(direct!.WaitAsync(Wait));
+                    Require(NoWrite(context, response), "Caller abort after expiry wrote a reply.");
+                }
+                else if (scenario == "deadline")
+                    Error(await wire!.WaitAsync(Wait), "\"r1\"", -32001, "The operation deadline expired.");
+                else
+                    Error(await wire!.WaitAsync(Wait), "\"r1\"", -32603, "Internal error");
+
+                Require(store.GetCalls == 1 && store.Reads == 0 && store.Disposals == 1 && host.CapacitySnapshot?.ActiveOperations == 0,
+                    "Cooperative cancellation did not clean up after exactly one target handler.");
+            });
+        }
+
+        var failures = checks.Count(check => !check.Passed);
+        await using var file = File.Open(output, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        await JsonSerializer.SerializeAsync(file, new { status = failures == 0 ? "passed" : "failed", passed = checks.Count - failures, failed = failures, checks },
+            new JsonSerializerOptions(JsonSerializerOptions.Web) { WriteIndented = true });
+        return failures == 0 ? 0 : 3;
+    }
+
+    private static string Call(string? id = "\"r1\"", string method = "catalog.get", string? parameters = Parameters) =>
+        "{\"jsonrpc\":\"2.0\",\"method\":\"" + method + "\"" +
+        (parameters is null ? "" : ",\"params\":" + parameters) + (id is null ? "" : ",\"id\":" + id) + "}";
+
+    private static async Task<Reply> Send(HttpClient client, string body, string? token, string path = "/jsonrpc",
+        string mediaType = "application/json", bool chunked = false, CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, path);
+        request.Content = new StringContent(body, Encoding.UTF8, mediaType);
+        if (chunked) request.Headers.TransferEncodingChunked = true;
+        if (token is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        request.Headers.Add("X-Tenant", "tenant-b");
+        request.Headers.Add("X-Role", "admin");
+        request.Headers.Add("X-Subject", "bob");
+        using var response = await client.SendAsync(request, cancellationToken);
+        return new(response.StatusCode, await response.Content.ReadAsStringAsync(cancellationToken),
+            response.Content.Headers.ContentType?.MediaType, response.Headers.WwwAuthenticate.Any(value => value.Scheme == "Bearer"));
+    }
+
+    private static JsonElement Envelope(Reply reply, string id, string payload)
+    {
+        Require(reply.Status == HttpStatusCode.OK && reply.MediaType == "application/json", "RPC status or response media type differs.");
+        var json = reply.Json;
+        Require(json.GetProperty("jsonrpc").GetString() == "2.0" && json.EnumerateObject().Count() == 3 && json.TryGetProperty(payload, out _),
+            "RPC envelope has missing or extra fields.");
+        using var expected = JsonDocument.Parse(id);
+        var observed = json.GetProperty("id");
+        Require(observed.ValueKind == expected.RootElement.ValueKind &&
+            (observed.ValueKind == JsonValueKind.Number ? observed.GetRawText() == id : JsonElement.DeepEquals(observed, expected.RootElement)),
+            "RPC id value or type differs.");
+        return json;
+    }
+
+    private static void Error(Reply reply, string id, int code, string message)
+    {
+        var error = Envelope(reply, id, "error").GetProperty("error");
+        Require(error.EnumerateObject().Count() == 2 && error.TryGetProperty("code", out var actualCode) &&
+            actualCode.GetInt32() == code && error.TryGetProperty("message", out var actualMessage) && actualMessage.GetString() == message,
+            "RPC error had the wrong code, message or redaction for expected code " + code + ".");
+    }
+
+    private static DefaultHttpContext DirectContext(IServiceProvider services, Stream request, Stream response, string jwt, CancellationToken token)
+    {
+        var context = new DefaultHttpContext
+        {
+            RequestServices = services,
+            RequestAborted = token,
+            User = new ClaimsPrincipal(new ClaimsIdentity("Bearer"))
+        };
+        context.Request.Method = "POST";
+        context.Request.ContentType = "application/json";
+        context.Request.ContentLength = request.Length;
+        context.Request.Headers.Authorization = "Bearer " + jwt;
+        context.Request.Body = request;
+        context.Response.Body = response;
+        return context;
+    }
+
+    private static bool NoWrite(HttpContext context, Stream response) =>
+        !context.Response.HasStarted && response.Length == 0 && context.Response.ContentType is null;
+
+    private static void ResetReadGates(CatalogStore store)
+    {
+        store.ReadEntered = CatalogStore.NewSignal();
+        store.ReadCanceled = CatalogStore.NewSignal();
+        store.ReadRelease = CatalogStore.NewSignal();
+        store.ReadCleanupEntered = CatalogStore.NewSignal();
+        store.ReadCleanupRelease = CatalogStore.NewSignal();
+    }
+
+    private static void ReleaseReadGates(CatalogStore store)
+    {
+        store.ReadRelease?.TrySetResult();
+        store.ReadCleanupRelease?.TrySetResult();
+    }
+
+    private static async Task Canceled(Task pending)
+    {
+        try { await pending.WaitAsync(Wait); }
+        catch (OperationCanceledException) { return; }
+        throw new AssertionException("Cancelled request completed normally.");
+    }
+
+    private static async Task Until(Func<bool> condition)
+    {
+        using var timeout = new CancellationTokenSource(Wait);
+        while (!condition()) await Task.Delay(10, timeout.Token);
+    }
+
+    private static WorkCount Count(CatalogStore store) =>
+        new(store.Dispatches, store.Factories, store.GetCalls, store.ListCalls, store.SetCalls, store.Reads, store.Writes, store.Disposals);
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition) throw new AssertionException(message);
+    }
+
+    private sealed record CheckResult(string Name, bool Passed, string? Error);
+    private readonly record struct WorkCount(int Dispatches, int Factories, int Gets, int Lists, int Sets, int Reads, int Writes, int Disposals);
+    private sealed record Reply(HttpStatusCode Status, string Body, string? MediaType, bool BearerChallenge)
+    {
+        internal JsonElement Json
+        {
+            get
+            {
+                using var document = JsonDocument.Parse(Body);
+                return document.RootElement.Clone();
+            }
+        }
+    }
+
+    private sealed class AssertionException(string message) : Exception(message);
+
+    // One deadline timer per test host. Trigger it only after the real handler enters its wait.
+    private sealed class ManualDeadline : TimeProvider
+    {
+        private ManualTimer? timer;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var created = new ManualTimer(callback, state);
+            if (Interlocked.CompareExchange(ref timer, created, null) is not null)
+                throw new AssertionException("Unexpected additional deadline timer.");
+            return created;
+        }
+
+        internal void Expire() => (Volatile.Read(ref timer) ?? throw new AssertionException("Missing deadline timer.")).Fire();
+
+        private sealed class ManualTimer(TimerCallback callback, object? state) : ITimer
+        {
+            private int stopped;
+
+            internal void Fire()
+            {
+                if (Interlocked.Exchange(ref stopped, 1) == 0) callback(state);
+            }
+
+            public bool Change(TimeSpan dueTime, TimeSpan period) => false;
+            public void Dispose() => Interlocked.Exchange(ref stopped, 1);
+            public ValueTask DisposeAsync()
+            {
+                Dispose();
+                return ValueTask.CompletedTask;
+            }
+        }
+    }
+}

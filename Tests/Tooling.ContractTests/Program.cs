@@ -1404,7 +1404,7 @@ Check("small-api-validate-sparse-graphql-plan-requires-host", () =>
 });
 
 string[] SmallArguments(string target) => [.. NewArguments(target), "--profile", "small-api"];
-string[] smallFiles = ["Catalog.cs", "Consumer.csproj", "ContractExport.cs", "FixtureHost.cs", "NuGet.Config", "Program.cs", "README.md", "SelfTest.cs",
+string[] smallFiles = ["Catalog.cs", "CatalogJsonRpc.cs", "Consumer.csproj", "ContractExport.cs", "FixtureHost.cs", "JsonRpcSelfTest.cs", "NuGet.Config", "Program.cs", "README.md", "SelfTest.cs",
     "appsettings.graphql-only.json", "appsettings.graphql.json", "appsettings.json", "appsettings.off.json", "engine-source.json", "global.json"];
 
 Check("small-api-release-candidate-jwt-policy-rejected-before-output", () =>
@@ -1485,7 +1485,7 @@ Check("scaffold-requires-only-selected-profile-source-inputs", () =>
     var retry = Run(smallArgs);
     Assert(retry.Code == 0 && retry.Error.Length == 0, "Small API must scaffold to the same destination after restoring the catalog: " + retry.Error);
     Assert(Snapshot(smallTarget).Keys.Order(StringComparer.Ordinal).SequenceEqual(smallFiles.Order(StringComparer.Ordinal)),
-        "Expected the complete fourteen-file Small API scaffold.");
+        "Expected the complete Small API scaffold.");
 });
 
 Check("scaffold-preserves-sdk-and-nuget-policy-bytes", () =>
@@ -1538,6 +1538,7 @@ Check("small-api-exact-files-determinism-and-profile-specific-validation", () =>
     Assert(sdkPolicy.RootElement.GetProperty("sdk").GetProperty("allowPrerelease").ValueKind == JsonValueKind.False);
     var projectText = File.ReadAllText(Path.Combine(first, "Consumer.csproj"));
     Assert(projectText.Contains("Microsoft.AspNetCore.Authentication.JwtBearer\" Version=\"[11.0.0]\"", StringComparison.Ordinal));
+    Assert(projectText.Contains("Microsoft.Bcl.Cryptography\" Version=\"[10.0.16]\"", StringComparison.Ordinal));
     Assert(!projectText.Contains("-rc.", StringComparison.Ordinal), "A generated current project must not retain an RC package reference.");
     foreach (var name in new[] { "appsettings.json", "appsettings.graphql.json", "appsettings.graphql-only.json", "appsettings.off.json" })
     {
@@ -1618,7 +1619,7 @@ string CapabilityConfig(string path, string fixtureValue, params string[] enable
 void AssertCapabilityDiagnostic(CliResult result, string[] unsupported, string? redacted = null)
 {
     AssertDiagnostic(result, "config.capability", redacted);
-    var expected = $$"""{"success":false,"code":"config.capability","message":"The small-api profile supports only host, API and GraphQL activation; disable unsupported capabilities.","unsupported":{{JsonSerializer.Serialize(unsupported)}},"supported":["api","graphql","host"]}""";
+    var expected = $$"""{"success":false,"code":"config.capability","message":"The small-api profile supports only host, API, GraphQL and JSON-RPC activation; disable unsupported capabilities.","unsupported":{{JsonSerializer.Serialize(unsupported)}},"supported":["api","graphql","host","jsonrpc"]}""";
     Assert(result.Error == expected + Environment.NewLine, "Unexpected capability rejection stderr: " + result.Error);
 }
 
@@ -1663,7 +1664,17 @@ Check("small-api-missing-config-rejection-keeps-exact-stderr", () =>
     Assert(result.Error == """{"success":false,"code":"path.io","message":"The source, configuration or output path could not be safely read or written."}""" + Environment.NewLine);
 });
 
-for (var position = 1; position <= 14; position++)
+Check("small-api-jsonrpc-capability-explicitly-selects-host", () =>
+{
+    var path = CapabilityConfig(Path.Combine(Scope(), "config.json"), "unrelated-fixture", "jsonrpc");
+    var result = Run("validate", "--profile", "small-api", "--config", path);
+    Assert(result.Code == 0 && result.Error.Length == 0);
+    using var report = JsonDocument.Parse(result.Output);
+    var order = report.RootElement.GetProperty("activationOrder").EnumerateArray().Select(x => x.GetString());
+    Assert(order.SequenceEqual(new[] { "host", "jsonrpc" }));
+});
+
+for (var position = 1; position <= smallFiles.Length; position++)
 foreach (var after in new[] { false, true })
 {
     var fault = position; var afterWrite = after;
