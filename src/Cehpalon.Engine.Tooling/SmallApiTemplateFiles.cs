@@ -54,6 +54,7 @@ internal static class SmallApiTemplateFiles
             return versions.Length == 1 && (string?)versions[0].Attribute("Version") == expected;
         }
         return Pinned("Microsoft.AspNetCore.Authentication.JwtBearer", "[11.0.0]")
+            && Pinned("Microsoft.Bcl.Cryptography", "[10.0.16]")
             && Pinned("HotChocolate.AspNetCore", "[16.7.1]");
     }
 
@@ -92,6 +93,7 @@ internal static class SmallApiTemplateFiles
     <Compile Include="Program.cs" /><Compile Include="SelfTest.cs" /><Compile Include="FixtureHost.cs" /><Compile Include="Catalog.cs" /><Compile Include="ContractExport.cs" />
     <Content Include="appsettings*.json" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="[11.0.0]" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="[10.0.16]" />
     <ProjectReference Include="{{Project("Cehpalon.Engine.Core")}}" />
     <ProjectReference Include="{{Project("Cehpalon.Engine.Composition")}}" />
     <ProjectReference Include="{{Project("Cehpalon.Engine.Identity.Contracts")}}" />
