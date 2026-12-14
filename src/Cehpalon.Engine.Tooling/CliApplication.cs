@@ -88,7 +88,10 @@ public static class CliApplication
             // Other diagnostics can include input-derived paths and must stay redacted.
             Write(error, new { success = false, code = "config.invalid", message = "Configuration was rejected before activation.",
                     diagnostics = failure.Diagnostics.Select(diagnostic => new CliConfigurationDiagnostic(
-                        diagnostic.Code, "$.Cehpalon", "Configuration violates the selected profile.",
+                        diagnostic.Code, "$.Cehpalon",
+                        diagnostic.Code == "CFG_SECTION"
+                            ? "Add the required top-level section 'Cehpalon' using this exact casing."
+                            : "Configuration violates the selected profile.",
                         diagnostic.Code == "CFG_PROFILE" ? $"{diagnostic.Path}: {diagnostic.Message}" : null)) });
             return 2;
         }

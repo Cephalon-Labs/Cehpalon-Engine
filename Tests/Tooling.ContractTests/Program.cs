@@ -1010,9 +1010,7 @@ Check("valid-generated-config-validates-without-changing-files", () =>
     var before = Snapshot(parent);
     var config = Path.Combine(target, "appsettings.json");
     var result = Run("validate", "--config", config);
-    Assert(result.Code == 0 && result.Error.Length == 0, "Generated config rejected: " + result.Error);
-    using var json = JsonDocument.Parse(result.Output);
-    Assert(json.RootElement.GetProperty("profile").GetString() == "portable-request-reply");
+    AssertConfigByteSuccess(result, "portable-request-reply");
     var explicitProfile = Run("validate", "--config", config, "--profile", "portable-request-reply");
     Assert(explicitProfile.Code == 0 && explicitProfile.Error.Length == 0);
     Assert(result.Output == explicitProfile.Output, "Omitting --profile should yield the same result as the explicit portable profile.");
@@ -1211,27 +1209,29 @@ Check("directory-config-is-rejected-without-mutation", () =>
     Assert(!Directory.EnumerateFileSystemEntries(parent).Any());
 });
 
-foreach (var invalid in new (string Name, string Text)[]
+const string redactedConfigMessage = "Configuration violates the selected profile.";
+const string sectionConfigMessage = "Add the required top-level section 'Cehpalon' using this exact casing.";
+foreach (var invalid in new (string Name, string Text, string Code, string Message)[]
 {
-    ("empty", ""),
-    ("malformed", "{ not-json SUPER_SECRET_CONFIG_VALUE"),
-    ("no-engine-section", "{\"ConnectionStrings\":{\"Secret\":\"SUPER_SECRET_CONFIG_VALUE\"}}"),
-    ("scalar-root", "\"SUPER_SECRET_CONFIG_VALUE\""),
-    ("array-root", "[\"SUPER_SECRET_CONFIG_VALUE\"]"),
-    ("duplicate-engine-sections", "{\"Cehpalon\":{},\"Cehpalon\":{\"secret\":\"SUPER_SECRET_CONFIG_VALUE\"}}")
+    ("empty", "", "CFG_JSON", redactedConfigMessage),
+    ("malformed", "{ not-json SUPER_SECRET_CONFIG_VALUE", "CFG_JSON", redactedConfigMessage),
+    ("no-engine-section", """{"ConnectionStrings":{"Secret":"SUPER_SECRET_CONFIG_VALUE"}}""", "CFG_SECTION", sectionConfigMessage),
+    ("wrong-case-engine-section", """{"cehpalon":{"Secret":"SUPER_SECRET_CONFIG_VALUE"}}""", "CFG_SECTION", sectionConfigMessage),
+    ("scalar-root", "\"SUPER_SECRET_CONFIG_VALUE\"", "CFG_ROOT", redactedConfigMessage),
+    ("array-root", """["SUPER_SECRET_CONFIG_VALUE"]""", "CFG_ROOT", redactedConfigMessage),
+    ("duplicate-engine-sections", """{"Cehpalon":{},"Cehpalon":{"secret":"SUPER_SECRET_CONFIG_VALUE"}}""", "CFG_DUPLICATE", redactedConfigMessage)
 })
 {
-    Check("invalid-config-" + invalid.Name + "-preserves-bytes-and-redacts-content", () =>
+    foreach (var profile in new[] { null, "portable-request-reply", "small-api" })
     {
-        var parent = Scope();
-        var path = Path.Combine(parent, "config.json");
-        File.WriteAllText(path, invalid.Text, new UTF8Encoding(false));
-        var before = Snapshot(parent);
-        var result = Run("validate", "--config", path);
-        Assert(result.Code == 2, "Invalid config must be exit2, got " + result.Code);
-        Assert(!(result.Output + result.Error).Contains("SUPER_SECRET_CONFIG_VALUE", StringComparison.Ordinal), "Config content leaked into CLI output.");
-        SameSnapshot(before, parent);
-    });
+        Check($"invalid-config-{invalid.Name}-{profile ?? "default"}-preserves-bytes-and-redacts-content", () =>
+        {
+            var result = ValidateConfigByteFixture(Encoding.UTF8.GetBytes(invalid.Text), profile);
+            Assert(result.Code == 2 && result.Output.Length == 0, "Invalid configuration must exit 2 with empty stdout.");
+            var expected = $$"""{"success":false,"code":"config.invalid","message":"Configuration was rejected before activation.","diagnostics":[{"code":"{{invalid.Code}}","path":"$.Cehpalon","message":{{JsonSerializer.Serialize(invalid.Message)}}}]}""";
+            Assert(result.Error == expected + Environment.NewLine, "Expected one exact, redacted configuration diagnostic on stderr.");
+        });
+    }
 }
 
 Check("oversize-config-rejected-without-content-disclosure", () =>
@@ -1543,9 +1543,7 @@ Check("small-api-exact-files-determinism-and-profile-specific-validation", () =>
     {
         var config = Path.Combine(first, name); var before = Snapshot(first);
         var result = Run("validate", "--profile", "small-api", "--config", config);
-        Assert(result.Code == 0 && result.Error.Length == 0);
-        using var json = JsonDocument.Parse(result.Output);
-        Assert(json.RootElement.GetProperty("profile").GetString() == "small-api");
+        AssertConfigByteSuccess(result, "small-api");
         SameSnapshot(before, first);
     }
     Assert(Run("validate", "--config", Path.Combine(first, "appsettings.json")).Code == 2,
