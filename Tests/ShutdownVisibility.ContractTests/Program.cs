@@ -159,6 +159,10 @@ await Check("host-stop-recipe-closes-admission-while-a-graphql-field-finishes", 
     await HostStop.GraphQLAdmissionClosesAtStoppingAsync(HostDrain.Awaited));
 await Control("control-graphql-host-without-the-recipe-admits-the-direct-probe", "graphql-stop-closed", () =>
     HostStop.GraphQLAdmissionClosesAtStoppingAsync(HostDrain.None));
+await Check("host-stop-awaits-graphql-dispatch-after-request-abort-and-web-stop", async () =>
+    await HostStop.StopAwaitsGraphQLDispatchAfterAbortAsync(HostDrain.Awaited));
+await Control("control-skipping-the-drain-wait-after-graphql-abort-fails-stop-ordering", "drain-before-stop", () =>
+    HostStop.StopAwaitsGraphQLDispatchAfterAbortAsync(HostDrain.NotAwaited));
 await Check("host-stop-recipe-returns-only-after-an-admitted-worker-unit-is-visible", async () =>
     await HostStop.StopAwaitsAdmittedWorkerUnitAsync(HostDrain.Awaited));
 await Check("host-shutdown-timeout-ends-the-recipe-wait-without-faulting-stop-and-the-unit-completes-once", async () =>
@@ -187,7 +191,7 @@ var report = new
         "Cold dispatch histogram publication is exercised over HTTP and single-field GraphQL documents only, not multi-field documents or other transports. The drain rows use a primed instrument.",
         "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
         "The lifecycle recovery row dispatches in process; the transport recovery rows cover one loopback entry module serving HTTP or single-field GraphQL only (no Worker or other transport). Both read budget state by snapshot, not by gauges.",
-        "Host-stop drain is shown for the README recipe on a loopback WebApplication only. The single-field GraphQL row covers transport and admission. The existing direct-dispatch row checks worker drain ordering.",
+        "Host-stop drain covers the loopback WebApplication recipe only. The GraphQL post-web row uses a fixture bridge that ends its wait on request abort while retaining the admitted dispatch. The direct-dispatch row checks worker drain ordering.",
         "The Lane S drain rows still call DrainAsync directly."
     },
     passed = checks.Count - failed,
@@ -672,7 +676,8 @@ static class LaneS
 sealed record FixtureOptions(
     int Capacity, bool HoldCleanup, int SinkCapacity, bool WithCallback, bool DeferCallback = false,
     bool DuplicateCallback = false, bool CallbackThrows = false, bool ListenerThrows = false, bool BreakIsolation = false,
-    HostDrain HostDrain = HostDrain.None, TimeSpan? ShutdownTimeout = null, bool ServicesStopConcurrently = false);
+    HostDrain HostDrain = HostDrain.None, TimeSpan? ShutdownTimeout = null, bool ServicesStopConcurrently = false,
+    bool EndRequestOnAbort = false);
 
 /// <summary>A preallocated, non-blocking completion sink. A full sink counts a drop instead of blocking or growing.
 /// <see cref="Accepted"/> counts attempts; a slot is read only after every attempt has been published.</summary>
@@ -858,11 +863,13 @@ sealed class LaneSFixture : IAsyncDisposable
     public TaskCompletionSource NonCooperativeRelease { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
     public int BridgeCalls => Volatile.Read(ref bridgeCalls);
     public int HandlerEntries => Volatile.Read(ref handlerEntries);
+    public bool RequestsFinished => inFlight.IsEmpty;
+    public Task? OutlivingDispatch { get; private set; }
     public CancellationToken ApplicationStopping => app!.Lifetime.ApplicationStopping;
     /// <summary>Completion and point counts when the host-stop recipe returned, and whether its wait timed out.</summary>
     public TaskCompletionSource<(int Completions, int Points, bool TimedOut)> HostDrainReturned { get; } =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
-    /// <summary>Set when the host-stop recipe's StopAsync begins.</summary>
+    /// <summary>Set when the host-stop recipe enters its wait or returns synchronously.</summary>
     public TaskCompletionSource HostDrainStopEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     /// <summary>Dispatch through the budget without a request, as a worker or background caller would.</summary>
@@ -1006,8 +1013,17 @@ sealed class LaneSFixture : IAsyncDisposable
                 return await fixture.Deadline.DispatchAsync<TRequest, TResponse>(
                     fixture.Dispatcher, operationId, request, operationContext, cancellationToken);
             Interlocked.Increment(ref fixture.bridgeCalls);
-            var result = await fixture.Budget.DispatchAsync<TRequest, TResponse>(
+            var dispatch = fixture.Budget.DispatchAsync<TRequest, TResponse>(
                 fixture.Dispatcher, operationId, request, operationContext, cancellationToken);
+            if (fixture.Options.EndRequestOnAbort)
+            {
+                // Only this single-field fixture lets the resolver exit on abort. The handler still receives
+                // cancellation and the fixture owns the underlying non-cooperative dispatch until it finishes.
+                var unit = dispatch.AsTask();
+                fixture.OutlivingDispatch = unit;
+                return await unit.WaitAsync(cancellationToken);
+            }
+            var result = await dispatch;
             // Broken fixture: lets an observer failure change the transport result.
             if (fixture.Options.BreakIsolation && Volatile.Read(ref fixture.observerFaulted) != 0)
                 throw new InvalidOperationException("Observer failure leaked into the result.");

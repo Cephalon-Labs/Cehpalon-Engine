@@ -34,9 +34,16 @@ sealed class DrainOnHostStop(OperationConcurrencyBudget budget, HostDrain mode =
         return Task.CompletedTask;
     }
 
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public Task StopAsync(CancellationToken cancellationToken)
     {
+        // Publish the barrier after the recipe either suspended on the drain or returned synchronously.
+        var stop = WaitForDrainAsync(cancellationToken);
         stopEntered?.Invoke();
+        return stop;
+    }
+
+    private async Task WaitForDrainAsync(CancellationToken cancellationToken)
+    {
         var timedOut = false;
         try
         {
@@ -167,6 +174,55 @@ static class HostStop
             "completions=success:1; histogram=success:1; active=0; drops=0";
     }
 
+    /// <summary>The aborted GraphQL request leaves the web pipeline while the fixture still owns its dispatch.</summary>
+    public static async Task<string> StopAwaitsGraphQLDispatchAfterAbortAsync(HostDrain drain)
+    {
+        var f = await LaneSFixture.StartAsync(new(Capacity: 2, HoldCleanup: false, SinkCapacity: 4, WithCallback: true,
+            HostDrain: drain, EndRequestOnAbort: true));
+        (int Completions, int Points, bool TimedOut) atReturn;
+        await using (f)
+        {
+            var request = f.PostGraphQLAsync(("held", 4));
+            Task? stopping = null;
+            try
+            {
+                await f.WaitEnteredAsync(1);
+                stopping = f.StopHostAsync();
+                await WaitClosedAsync(f);
+                f.AbortInFlight();
+                var response = await request.WaitAsync(LaneS.Watchdog);
+                await f.HostDrainStopEntered.Task.WaitAsync(LaneS.Watchdog);
+                LaneS.Require(response.Status == -1 && f.RequestsFinished && f.OutlivingDispatch is { IsCompleted: false }
+                    && f.BridgeCalls == 1 && f.HandlerEntries == 1
+                    && f.Budget.GetSnapshot() is { IsAdmissionClosed: true, ActiveOperations: 1 }
+                    && f.Sink.Accepted == 0 && f.Metrics.DispatchCount == 0, "graphql-post-web",
+                    "Expected one held dispatch and no telemetry after the aborted GraphQL request and web server stopped.");
+                if (drain == HostDrain.Awaited)
+                    LaneS.Require(!stopping.IsCompleted && !f.HostDrainReturned.Task.IsCompleted, "graphql-stop-pending",
+                        "The recipe and host must still be waiting for the admitted GraphQL dispatch.");
+                else
+                    LaneS.Require(await f.HostDrainReturned.Task.WaitAsync(LaneS.Watchdog) == (0, 0, false),
+                        "graphql-skipped-wait", "The skip-wait control must return before either observation exists.");
+            }
+            finally
+            {
+                f.NonCooperativeRelease.TrySetResult();
+                if (f.OutlivingDispatch is { } unit) await unit.WaitAsync(LaneS.Watchdog);
+                if (stopping is not null) await stopping.WaitAsync(LaneS.Watchdog);
+            }
+            atReturn = await f.HostDrainReturned.Task.WaitAsync(LaneS.Watchdog);
+            RequireSuccesses(f);
+            f.MarkCounted();
+        }
+        f.RequireNothingAfterCounting();
+        RequireDrainBeforeStop(atReturn);
+        return "aborted GraphQL request, post-web active=1, atRecipeReturn=1 completion and 1 point, active=0, drops=0";
+    }
+
+    private static void RequireDrainBeforeStop((int Completions, int Points, bool TimedOut) atReturn) =>
+        LaneS.Require(atReturn == (1, 1, false), "drain-before-stop",
+            $"The recipe must return after one completion and one point, without timing out; got {atReturn}.");
+
     /// <summary>With no HTTP request in flight, host stop returns only after an admitted worker-style unit's
     /// completion and histogram point exist. The server does not wait for such work; only the recipe does.</summary>
     public static async Task<string> StopAwaitsAdmittedWorkerUnitAsync(HostDrain drain)
@@ -187,8 +243,7 @@ static class HostStop
             LaneS.Require((await unit.WaitAsync(LaneS.Watchdog)).IsSuccess, "stop-held", "The worker unit must succeed.");
             await stopping.WaitAsync(LaneS.Watchdog);
             atReturn = await f.HostDrainReturned.Task.WaitAsync(LaneS.Watchdog);
-            LaneS.Require(atReturn == (1, 1, false), "drain-before-stop",
-                $"The recipe must return after one completion and one point, without timing out; got {atReturn}.");
+            RequireDrainBeforeStop(atReturn);
             RequireSuccesses(f);
             f.MarkCounted();
         }

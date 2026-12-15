@@ -52,7 +52,7 @@ paths separately from the primed drain rows.
 
 ## Host-stop recipe
 
-Four rows run the host recipe documented in the HTTP adapter README
+Five rows run the host recipe documented in the HTTP adapter README
 (`DrainOnHostStop` in `HostStop.cs`) on a loopback `WebApplication`, each with a
 fresh host, budget, sink and listener.
 
@@ -72,6 +72,17 @@ fresh host, budget, sink and listener.
   operations and the sink has zero drops. With the recipe disabled, the probe
   reaches its handler and adds its own observations before the field is
   released. The same admission assertion then fails at `graphql-stop-closed`.
+- **GraphQL dispatch after web shutdown.** A separate single-field request
+  enters a non-cooperative handler. Once admission closes, the fixture aborts
+  the request. Its opt-in bridge passes cancellation to the handler and ends
+  the resolver's wait while retaining the actual dispatch task. When the
+  server has stopped and the recipe reaches its wait, the request is gone,
+  one slot remains active, and completions and points are both zero. The
+  recipe must still be pending. Releasing the handler yields one success
+  completion, one point and zero active slots or drops. The skip-wait
+  control instead records zero completions and points at recipe return.
+  Both paths release and join the dispatch and check for late observations
+  before evaluating the recorded return counts.
 - **Worker unit visible before stop returns.** With no request in flight, a
   worker-style unit is admitted and held, and the host starts to stop. The
   recipe must return only after one completion and one histogram point exist.
@@ -174,7 +185,8 @@ occurs once in the check it targets.
      GraphQL error;
    - an HTTP module that drains the core budget before its host stops
      (`transport-order`);
-   - a recipe that skips the drain wait (`drain-before-stop`);
+   - a recipe that skips the drain wait for a worker or a GraphQL dispatch
+     that outlives its aborted request (`drain-before-stop` in each case);
    - a recipe that awaits the drain without the shutdown token
      (`timeout-stop`, after a 10 s bound).
 
@@ -184,7 +196,9 @@ These checks prove visibility on fixture hosts and loopback only. They do not
 prove export, durability, delivery to any backend, timing overhead or
 production readiness. The Lane S drain rows still call `DrainAsync` themselves;
 the host-stop rows cover the documented recipe on a loopback `WebApplication`
-only. The single-field GraphQL row covers transport and admission during stop.
-The direct-dispatch row is the separate evidence for recipe wait ordering
-(Engine PR #81). Other hosts and Worker hosting are outside this fixture. The
+only. The successful GraphQL response covers transport and admission during
+stop. Ordering after an abort depends on the test bridge retaining the
+dispatch. The default bridge continues to await its dispatch. The separate
+worker-style row uses direct dispatch (Engine PR #81).
+Other hosts and Worker hosting are outside this fixture. The
 10 s rows make one run take about 45 s.
