@@ -16,7 +16,9 @@ var cacheCalls = new List<(string Command, string Key)>();
 var errors = new List<string>();
 try
 {
-    var imageId = await docker.RunAsync(default, "image", "inspect", "--format", "{{.Id}}", DockerFixture.Image);
+    var image = await docker.RunAsync(default, "image", "inspect", "--format",
+        "{{.Id}} {{.Os}} {{.Architecture}}", DockerFixture.Image);
+    Require(image == $"{DockerFixture.ConfigDigest} linux amd64", "Expected the pinned Linux amd64 image config.");
     var container = await docker.RunAsync(default, "create", "--pull=never", "--network=none",
         "--tmpfs", "/data", "--label", docker.OwnerLabel, "--name", docker.Name, DockerFixture.Image,
         "valkey-server", "--save", "", "--appendonly", "no");
@@ -24,7 +26,7 @@ try
 
     var configuration = await docker.RunAsync(default, "container", "inspect", "--format",
         "{{.Image}} {{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}} {{len .HostConfig.Tmpfs}}", container);
-    Require(configuration == $"{imageId} none 0 1", "The container must use the pinned image with no network or ports and one tmpfs.");
+    Require(configuration == $"{DockerFixture.ConfigDigest} none 0 1", "The container must use the pinned image with no network or ports and one tmpfs.");
     using var mounts = JsonDocument.Parse(await docker.RunAsync(default, "container", "inspect",
         "--format", "{{json .Mounts}}", container));
     Require(mounts.RootElement.ValueKind is JsonValueKind.Null ||
@@ -38,7 +40,10 @@ try
             break;
         await Task.Delay(TimeSpan.FromMilliseconds(100), readiness.Token);
     }
-    cases.Add("pinned local image starts with no external network or published ports");
+    var server = await docker.RunAsync(default, "exec", container, "valkey-cli", "--raw", "INFO", "server");
+    Require(server.Split('\n', StringSplitOptions.TrimEntries).Contains("valkey_version:9.1.3"),
+        "Expected Valkey 9.1.3.");
+    cases.Add("pinned Valkey 9.1.3 starts with no external network or published ports");
 
     var a = new TenantId("A");
     var b = new TenantId("B");
@@ -62,15 +67,13 @@ try
         return new CatalogHandler(docker, container, cacheCalls);
     }
 
-    TenantOperationDispatcher Dispatcher(TenantId member)
-    {
-        var authority = new FixtureAuthority(member);
-        return new(registry, new(authority, new([FixtureAuthority.Issuer], ["fixture"]),
+    TenantOperationDispatcher Dispatcher(FixtureAuthority authority) =>
+        new(registry, new(authority, new([FixtureAuthority.Issuer], ["fixture"]),
             authority, authority, TimeSpan.FromMinutes(1), authority));
-    }
 
-    var dispatcherA = Dispatcher(a);
-    var dispatcherB = Dispatcher(b);
+    var memberA = new FixtureAuthority(a, "member-A");
+    var dispatcherA = Dispatcher(memberA);
+    var dispatcherB = Dispatcher(new FixtureAuthority(b, "member-B"));
     async Task<string?> Authorized(TenantOperationDispatcher dispatcher, string action, CatalogRequest request)
     {
         var response = await dispatcher.DispatchAsync<CatalogRequest, string?>("catalog." + action, request,
@@ -85,25 +88,43 @@ try
     Require(await Authorized(dispatcherB, "read", requestB) == "beta", "B must read its own value.");
     cases.Add("same local ID retains different values for A and B");
 
-    var callsBeforeDenial = cacheCalls.Count;
-    var factoriesBeforeDenial = factories;
-    foreach (var action in new[] { "read", "invalidate" })
+    async Task DeniedActions(TenantOperationDispatcher dispatcher, CatalogRequest target, string reason)
     {
-        var denied = await dispatcherA.DispatchAsync<CatalogRequest, string?>("catalog." + action, requestB,
-            new("local-valkey-fixture"));
-        Require(!denied.IsSuccess && denied.Error.Code == "access.denied",
-            "An A-only fixture identity must be denied for B.");
-        Require(cacheCalls.Count == callsBeforeDenial && factories == factoriesBeforeDenial,
-            "Denied operations must stop before handler factory and cache calls.");
-        cases.Add("A-only authority targeting B is denied before " + action);
+        foreach (var action in new[] { "read", "write", "invalidate" })
+        {
+            var callsBefore = cacheCalls.Count;
+            var factoriesBefore = factories;
+            var request = action == "write" ? target with { Value = "unexpected-overwrite" } : target;
+            var denied = await dispatcher.DispatchAsync<CatalogRequest, string?>("catalog." + action, request,
+                new("local-valkey-fixture"));
+            Require(!denied.IsSuccess && denied.Error.Code == "access.denied",
+                $"Expected access.denied for {reason} during {action}.");
+            Require(cacheCalls.Count == callsBefore && factories == factoriesBefore,
+                $"Expected {reason} to stop before handler creation or cache access during {action}.");
+            cases.Add($"{reason} denied before {action}");
+        }
     }
 
-    Require(await Authorized(dispatcherA, "invalidate", requestA) == "1", "A must remove exactly one key.");
-    Require(await Authorized(dispatcherA, "read", requestA) is null, "A must observe its own invalidation.");
+    await DeniedActions(dispatcherA, requestB, "A targeting B");
+    await DeniedActions(dispatcherB, requestA, "B targeting A");
+
+    // Reuse the same dispatcher after revocation, with A's cached value still present.
+    memberA.Revoke();
+    await DeniedActions(dispatcherA, requestA, "revoked A membership targeting A");
+    Require(memberA.InactiveLookups == 3, "Each action must observe inactive membership afresh.");
+
+    var secondA = Dispatcher(new FixtureAuthority(a, "another-member-A"));
+    Require(await Authorized(secondA, "read", requestA) == "alpha", "A changed during the denied calls.");
+    Require(await Authorized(dispatcherB, "read", requestB) == "beta", "B changed during the denied calls.");
+    cases.Add("both values survive all denied operations");
+
+    Require(await Authorized(secondA, "invalidate", requestA) == "1", "A must remove exactly one key.");
+    Require(await Authorized(secondA, "read", requestA) is null, "A must observe its own invalidation.");
     Require(await Authorized(dispatcherB, "read", requestB) == "beta", "B must retain its unchanged value.");
     Require(cacheCalls.SequenceEqual(new (string, string)[]
     {
         ("SET", "catalog:A:shared-item"), ("SET", "catalog:B:shared-item"),
+        ("GET", "catalog:A:shared-item"), ("GET", "catalog:B:shared-item"),
         ("GET", "catalog:A:shared-item"), ("GET", "catalog:B:shared-item"),
         ("DEL", "catalog:A:shared-item"), ("GET", "catalog:A:shared-item"), ("GET", "catalog:B:shared-item"),
     }), "Only allowed commands for the actual checked keys may reach Valkey.");
@@ -174,21 +195,28 @@ sealed class CatalogHandler(DockerFixture docker, string container, List<(string
     }
 }
 
-sealed class FixtureAuthority(TenantId member)
+sealed class FixtureAuthority(TenantId member, string subject)
     : IIdentitySource, ITenantMembershipSource, IResourceScopeSource, ITenantAccessPolicy
 {
     public const string Issuer = "urn:fixture";
-    private readonly PrincipalId principal = new(Issuer, "member-" + member.Value);
+    private readonly PrincipalId principal = new(Issuer, subject);
     private readonly DateTimeOffset now = DateTimeOffset.UtcNow;
+    private bool active = true;
+    public int InactiveLookups { get; private set; }
+    public void Revoke() => active = false;
 
     public ValueTask<IdentitySnapshot?> ResolveAsync(CancellationToken token)
         => ValueTask.FromResult<IdentitySnapshot?>(new(principal, "fixture", now.AddMinutes(-1), now.AddMinutes(10)));
 
     public ValueTask<TenantMembershipSnapshot?> ResolveAsync(IdentitySnapshot identity, TenantId tenant,
         CancellationToken token)
-        => ValueTask.FromResult<TenantMembershipSnapshot?>(tenant.Equals(member) && identity.Principal.Equals(principal)
-            ? new(principal, member, true, now.AddMinutes(-1), now.AddMinutes(10), "m1")
-            : null);
+    {
+        if (!tenant.Equals(member) || !identity.Principal.Equals(principal))
+            return ValueTask.FromResult<TenantMembershipSnapshot?>(null);
+        if (!active) InactiveLookups++;
+        return ValueTask.FromResult<TenantMembershipSnapshot?>(new(principal, member, active,
+            now.AddMinutes(-1), now.AddMinutes(10), active ? "m1" : "m2"));
+    }
 
     public ValueTask<ResourceScopeSnapshot?> ResolveAsync(TenantId tenant, string kind, string id, CancellationToken token)
         => ValueTask.FromResult<ResourceScopeSnapshot?>(new(tenant, kind, id, "r1"));
@@ -200,6 +228,7 @@ sealed class FixtureAuthority(TenantId member)
 sealed class DockerFixture
 {
     public const string Image = "registry-1.docker.io/valkey/valkey@sha256:b94f4063db6015ab2fd39a764c241a107aa176c5e7801742af81f4f8f3cb532a";
+    public const string ConfigDigest = "sha256:73c18bbc52a293133732c020f09e16aed862ee30885cb1dba5ad52c1b973d5ac";
     public string Name { get; } = "cehpalon-7-valkey-" + Guid.NewGuid().ToString("N");
     public string OwnerLabel => "cehpalon.fixture.owner=" + Name;
     public List<object> Commands { get; } = [];

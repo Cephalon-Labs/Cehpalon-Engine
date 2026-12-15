@@ -1,0 +1,63 @@
+name: Valkey tenant isolation
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Tests/Tenancy.ValkeyContractTests/**
+      - src/Cehpalon.Engine.Core/**
+      - src/Cehpalon.Engine.Identity.Contracts/**
+      - src/Cehpalon.Engine.Tenancy/**
+      - Directory.Packages.props
+      - NuGet.Config
+      - global.json
+      - .github/workflows/valkey-tenant-contracts.yml
+  pull_request:
+    paths:
+      - Tests/Tenancy.ValkeyContractTests/**
+      - src/Cehpalon.Engine.Core/**
+      - src/Cehpalon.Engine.Identity.Contracts/**
+      - src/Cehpalon.Engine.Tenancy/**
+      - Directory.Packages.props
+      - NuGet.Config
+      - global.json
+      - .github/workflows/valkey-tenant-contracts.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  valkey:
+    name: Catalog isolation and membership revocation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PROJECT: Tests/Tenancy.ValkeyContractTests/Tenancy.ValkeyContractTests.csproj
+      IMAGE: registry-1.docker.io/valkey/valkey@sha256:b94f4063db6015ab2fd39a764c241a107aa176c5e7801742af81f4f8f3cb532a
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68
+        with:
+          global-json-file: global.json
+      - name: Build the locked fixture
+        shell: bash
+        run: |
+          dotnet restore "$PROJECT" --configfile NuGet.Config --locked-mode
+          dotnet build "$PROJECT" -c Release --no-restore -warnaserror
+      - name: Verify the isolated cache and publish only the synthetic operation trace
+        shell: bash
+        run: |
+          docker pull --platform linux/amd64 "$IMAGE"
+          report="$RUNNER_TEMP/valkey-private.json"
+          dotnet run --project "$PROJECT" -c Release --no-build -- "--output=$report"
+          jq -e '(.errors | length) == 0 and (.passed | length) == 14 and (.cacheCalls | length) == 9' "$report"
+          jq '{image, passed, cacheCalls}' "$report" > "$RUNNER_TEMP/valkey-summary.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: valkey-tenant-contracts
+          path: ${{ runner.temp }}/valkey-summary.json
+          if-no-files-found: error
+          retention-days: 14

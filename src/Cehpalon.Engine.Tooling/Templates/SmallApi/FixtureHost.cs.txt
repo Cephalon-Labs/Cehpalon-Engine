@@ -156,10 +156,11 @@ public sealed class FixtureHost : IAsyncDisposable
         http.User.Identity?.IsAuthenticated == true && JwtFixture.One(http.User, "iss") is { Length: > 0 } issuer
             && JwtFixture.One(http.User, "sub") is { Length: > 0 } subject
             ? issuer.Length.ToString(CultureInfo.InvariantCulture) + ":" + issuer + subject : null;
+    private static readonly string[] UnsupportedIds = __CEHPALON_UNSUPPORTED_MODULE_IDS__;
     public static ActivationPlan Compile(string configuration)
     {
         var descriptors=new List<ModuleDescriptor>{new("host",ModuleRole.Support),new("api",ModuleRole.EntryPoint,["host"]),new("graphql",ModuleRole.EntryPoint,["host"]),new("jsonrpc",ModuleRole.EntryPoint,["host"])};
-        foreach(var name in new[]{"worker","database","cache","broker","ai","retrieval"}) descriptors.Add(new(name,ModuleRole.EntryPoint));
+        foreach(var name in UnsupportedIds) descriptors.Add(new(name,ModuleRole.EntryPoint));
         var result=CompositionCompiler.Compile(configuration,descriptors);
         if(!result.IsSuccess) throw new ArgumentException("Invalid composition: "+string.Join(',',result.Diagnostics.Select(d=>d.Code)));
         var plan=result.Plan!;
@@ -254,7 +255,7 @@ public sealed class FixtureHost : IAsyncDisposable
                 Counters.JsonRpcFactories++;
                 return ValueTask.FromResult<IAsyncDisposable>(new NoResource());
             }));
-        foreach(var name in new[]{"worker","database","cache","broker","ai","retrieval"}) registrations.Add(new(name,_=>{Counters.ForbiddenFactories++;throw new InvalidOperationException("Disabled module activated: "+name);}));
+        foreach(var name in UnsupportedIds) registrations.Add(new(name,_=>{Counters.ForbiddenFactories++;throw new InvalidOperationException("Disabled module activated: "+name);}));
         lease=await PlanActivator.ActivateAsync(plan,registrations);
     }
     public async ValueTask DisposeAsync() {if(lease is not null) await lease.DisposeAsync();}

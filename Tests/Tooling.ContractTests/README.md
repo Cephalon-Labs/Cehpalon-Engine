@@ -47,6 +47,14 @@ activation order `host`, `api`, `graphql`. The `modules` array retains the
 `worker` decision with `isEnabled: false` and reason `explicit Enabled:false`.
 Validation leaves the input bytes unchanged and creates no artifacts.
 
+For the Small API profile, enabling `grpc` or `sse` produces a sorted
+`config.capability` diagnostic. The supported list stays limited to `api`,
+`graphql`, `host` and `jsonrpc`. Explicitly disabled entries select no host.
+Unknown IDs retain diagnostic precedence. In the generated consumer, the
+invalid-configuration and all-off self-test rows also exercise each of
+these two IDs and require zero host, service, endpoint and factory activity.
+These cases cover configuration behavior only. Both transports remain unsupported.
+
 When `Modules` explicitly enables only `graphql`, offline
 `validate --profile small-api` exits 0 and reports exactly `host`, then
 `graphql`, with no other enabled modules. Adding only `"host": { "Enabled": false }`

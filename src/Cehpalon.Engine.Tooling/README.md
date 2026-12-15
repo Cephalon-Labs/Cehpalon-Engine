@@ -94,8 +94,11 @@ GraphQL-only, all-off), global.json, NuGet.Config, engine-source.json and README
 It observes selected Engine inputs including Identity/Tenancy/HTTP/GraphQL and
 requires the existing exact JWT, cryptography and GraphQL package versions. It embeds template
 sources in the CLI assembly and does not read a Samples checkout at generation time.
-`validate --profile small-api` rejects unsupported selected Worker/provider modules
-before activation, in addition to Composition graph validation.
+`validate --profile small-api` recognizes `grpc` and `sse` as unsupported
+entrypoints alongside Worker and the unsupported provider modules. Enable
+either transport and validation exits with code 2 before activation.
+Explicitly disabling either leaves it inactive. Unknown IDs still produce
+`config.invalid` with `CFG_UNKNOWN_MODULE` before capability checks.
 The `config.capability` diagnostic lists active unsupported catalog IDs in
 `unsupported` and all supported catalog IDs (`api`, `graphql`, `host`, `jsonrpc`) in
 `supported`, both in ordinal order.

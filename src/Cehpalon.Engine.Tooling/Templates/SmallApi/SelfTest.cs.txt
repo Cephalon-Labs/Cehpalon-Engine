@@ -7,6 +7,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 
 namespace PortableConsumers.Generated;
@@ -487,6 +488,15 @@ public static async Task<int> Run(string output)
 {
 output=Path.GetFullPath(output);
 string Config(string filename)=>File.ReadAllText(Path.Combine(AppContext.BaseDirectory,filename),Encoding.UTF8);
+string WithTransport(string filename, string transport, bool enabled)
+{
+    var config = JsonNode.Parse(Config(filename))!;
+    config["Cehpalon"]!["Modules"]![transport] = new JsonObject { ["Enabled"] = enabled };
+    return config.ToJsonString();
+}
+bool Inactive(FixtureHost host) => host.Application is null && host.Counters is
+    { HostFactories: 0, HostDisposals: 0, ApiFactories: 0, GraphQLFactories: 0, JsonRpcFactories: 0,
+      GraphQLServices: 0, Endpoints: 0, ForbiddenFactories: 0 };
 var scenarios=new Dictionary<string,object>();
 if(File.Exists(output)) throw new IOException("Use a new report path.");
 var checks=new List<object>();var passed=0;var failed=0;
@@ -504,6 +514,17 @@ await Check("invalid configuration fails before host/module factories",async()=>
     catch(ArgumentException) { }
     Require(host.Counters.HostFactories==0 && host.Counters.ForbiddenFactories==0 && host.Application is null,"Invalid config did work");
     scenarios["invalid"]=new{counters=host.Counters,hasApplication=host.Application is not null};
+    foreach (var transport in new[] { "grpc", "sse" })
+    {
+        await using var unsupported = new FixtureHost();
+        try
+        {
+            await unsupported.Start(WithTransport("appsettings.json", transport, true), tls, jwt);
+            throw new InvalidOperationException("Unsupported transport started.");
+        }
+        catch (ArgumentException error) when (error.Message == "Unsupported sample capability.") { }
+        Require(Inactive(unsupported), "Unsupported transport activated a factory or endpoint.");
+    }
 });
 await Check("unsupported worker profile fails before host/module factories",async()=>
 {
@@ -518,6 +539,12 @@ await Check("all entrypoints disabled creates no WebApplication/listener/service
     await using var host=new FixtureHost();await host.Start(Config("appsettings.off.json"),tls,jwt);
     Require(host.Counters.HostFactories==0 && host.Counters.Endpoints==0 && host.Counters.GraphQLServices==0 && host.Counters.ForbiddenFactories==0 && host.Application is null,"Disabled host activated");
     scenarios["off"]=new{counters=host.Counters,hasApplication=host.Application is not null};
+    foreach (var transport in new[] { "grpc", "sse" })
+    {
+        await using var disabled = new FixtureHost();
+        await disabled.Start(WithTransport("appsettings.off.json", transport, false), tls, jwt);
+        Require(Inactive(disabled), "Disabled transport activated a factory or endpoint.");
+    }
 });
 
 var profiles=new List<object>();

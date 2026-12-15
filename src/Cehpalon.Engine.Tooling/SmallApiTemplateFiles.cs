@@ -31,11 +31,12 @@ internal static class SmallApiTemplateFiles
     internal static IReadOnlyList<string> SupportedModuleIds { get; } =
         Array.AsReadOnly(SupportedModules.Select(module => module.Id).Order(StringComparer.Ordinal).ToArray());
 
+    // The CLI and the generated host must distinguish unsupported selections from unknown IDs.
+    private static readonly string[] UnsupportedIds = ["worker", "database", "cache", "broker", "ai", "retrieval", "grpc", "sse"];
+
     internal static ModuleDescriptor[] Catalog() =>
     [
-        .. SupportedModules, new("worker", ModuleRole.EntryPoint),
-        new("database", ModuleRole.EntryPoint), new("cache", ModuleRole.EntryPoint),
-        new("broker", ModuleRole.EntryPoint), new("ai", ModuleRole.EntryPoint), new("retrieval", ModuleRole.EntryPoint)
+        .. SupportedModules, .. UnsupportedIds.Select(id => new ModuleDescriptor(id, ModuleRole.EntryPoint))
     ];
     internal static bool Supported(ActivationPlan plan) => plan.ActivationOrder.All(IsSupportedModule);
 
@@ -71,6 +72,8 @@ internal static class SmallApiTemplateFiles
                 ?? throw new InvalidOperationException("Missing bundled Small API source.");
             using var reader = new StreamReader(stream, utf8);
             var text = reader.ReadToEnd();
+            if (filename == "FixtureHost.cs") text = text.Replace("__CEHPALON_UNSUPPORTED_MODULE_IDS__",
+                System.Text.Json.JsonSerializer.Serialize(UnsupportedIds), StringComparison.Ordinal);
             if (filename == "ContractExport.cs") text = text.Replace("__CEHPALON_ENGINE_SOURCE_ROOT__",
                 System.Text.Json.JsonSerializer.Serialize(engineRoot), StringComparison.Ordinal);
             files.Add(filename, utf8.GetBytes(text));
@@ -226,8 +229,9 @@ package/source presence is not activation. /health is anonymous readiness only.
 Business routes /api/catalog/get,list,set and optional POST-only /graphql require
 valid JWT and TenantOperationDispatcher checks. GraphQL IDE/schema/introspection,
 WebSockets/batching/multipart/incremental execution remain disabled by the adapter.
-Worker/database/cache/broker/AI/retrieval are unsupported sentinel capabilities;
-enabling them fails before any host/module factory. The sole supported tuple is
+The CLI recognizes grpc and sse as unsupported alongside worker, database,
+cache, broker, ai and retrieval. Selecting them fails before any host or
+module factory runs. Explicitly disabled entries stay inactive. The sole supported tuple is
 Modular / SingleProcess / RequestReply.
 
 engine-source.json records observed selected editable source bytes, not immutable

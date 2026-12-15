@@ -1383,6 +1383,23 @@ Check("small-api-validate-reports-plan-with-explicitly-disabled-worker", () =>
         "Expected the Worker decision to report explicit disablement.");
 });
 
+foreach (var transport in new[] { "grpc", "sse" })
+{
+    Check("small-api-explicitly-disabled-" + transport + "-does-not-select-host", () =>
+    {
+        var bytes = ConfigByteFixture(modules: $$"""
+            "{{transport}}": { "Enabled": false }
+            """);
+        var result = ValidateConfigByteFixture(bytes, "small-api");
+        AssertConfigByteSuccess(result, "small-api");
+        using var json = JsonDocument.Parse(result.Output);
+        var plan = json.RootElement;
+        Assert(plan.GetProperty("activationOrder").GetArrayLength() == 0);
+        var decision = plan.GetProperty("modules").EnumerateArray().Single(m => m.GetProperty("id").GetString() == transport);
+        Assert(!decision.GetProperty("isEnabled").GetBoolean() && decision.GetProperty("reason").GetString() == "explicit Enabled:false");
+    });
+}
+
 Check("small-api-validate-sparse-graphql-plan-requires-host", () =>
 {
     const string graphqlOnly = "\"graphql\": { \"Enabled\": true }";
@@ -1604,7 +1621,7 @@ Check("small-api-subject-rate-limit-is-opt-in-429-and-subject-keyed", () =>
         && readme.Contains("No throughput or fairness claim.", StringComparison.Ordinal));
 });
 
-foreach (var capability in new[] { "worker", "database", "cache", "broker", "ai", "retrieval" })
+foreach (var capability in new[] { "worker", "database", "cache", "broker", "ai", "retrieval", "grpc", "sse" })
 {
     Check("small-api-pure-validation-rejects-unsupported-" + capability, () =>
     {
@@ -1640,7 +1657,7 @@ void AssertCapabilityDiagnostic(CliResult result, string[] unsupported, string? 
     Assert(result.Error == expected + Environment.NewLine, "Unexpected capability rejection stderr: " + result.Error);
 }
 
-foreach (var capability in new[] { "worker", "database", "cache", "broker", "ai", "retrieval" })
+foreach (var capability in new[] { "worker", "database", "cache", "broker", "ai", "retrieval", "grpc", "sse" })
 {
     Check("small-api-capability-diagnostic-lists-only-" + capability, () =>
     {
@@ -1652,14 +1669,14 @@ foreach (var capability in new[] { "worker", "database", "cache", "broker", "ai"
 Check("small-api-capability-diagnostic-lists-sorted-unique-unsupported-only", () =>
 {
     const string unrelated = "unrelated-config-value-fixture";
-    var path = CapabilityConfig(Path.Combine(Scope(), "config.json"), unrelated, "worker", "graphql", "database", "api", "cache", "ai");
-    AssertCapabilityDiagnostic(Run("validate", "--profile", "small-api", "--config", path), ["ai", "cache", "database", "worker"], unrelated);
+    var path = CapabilityConfig(Path.Combine(Scope(), "config.json"), unrelated, "worker", "sse", "graphql", "database", "api", "grpc", "cache", "ai");
+    AssertCapabilityDiagnostic(Run("validate", "--profile", "small-api", "--config", path), ["ai", "cache", "database", "grpc", "sse", "worker"], unrelated);
 });
 
 Check("small-api-unknown-module-rejection-precedes-capability-diagnostic", () =>
 {
     const string unknown = "unknown-module-fixture";
-    var path = CapabilityConfig(Path.Combine(Scope(), "config.json"), "unrelated-fixture", "worker", unknown);
+    var path = CapabilityConfig(Path.Combine(Scope(), "config.json"), "unrelated-fixture", "worker", "grpc", "sse", unknown);
     var result = Run("validate", "--profile", "small-api", "--config", path);
     AssertDiagnostic(result, "config.invalid", unknown, "CFG_UNKNOWN_MODULE");
     Assert(result.Error == """{"success":false,"code":"config.invalid","message":"Configuration was rejected before activation.","diagnostics":[{"code":"CFG_UNKNOWN_MODULE","path":"$.Cehpalon","message":"Configuration violates the selected profile."}]}""" + Environment.NewLine,
