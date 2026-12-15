@@ -43,6 +43,11 @@ public sealed class CatalogStore : IResourceScopeSource
     public TaskCompletionSource? WriteRelease { get; set; }
     public TaskCompletionSource? ReadRelease, ReadsEntered;
     public int ReadWaits;
+    // Opt-in observations and fault controls for the generated JSON-RPC self-test.
+    internal bool TrackRpcCalls;
+    internal int Dispatches, GetCalls, ListCalls, SetCalls;
+    internal TaskCompletionSource? ReadEntered, ReadCanceled, ReadCleanupEntered, ReadCleanupRelease;
+    internal Exception? ReadFailure, ReadDisposalFailure;
     public static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     public CatalogStore()
     {
@@ -94,25 +99,55 @@ public sealed class CatalogStore : IResourceScopeSource
     }
 }
 
-public sealed class CatalogHandler(CatalogStore store) : ITenantOperationHandler<GetItem,Item>,ITenantOperationHandler<ListItems,ItemPage>,ITenantOperationHandler<SetLabel,Item>,IDisposable
+public class CatalogHandler(CatalogStore store) : ITenantOperationHandler<GetItem,Item>,ITenantOperationHandler<ListItems,ItemPage>,ITenantOperationHandler<SetLabel,Item>,IDisposable
 {
+    private protected CatalogStore Store { get; } = store;
+
     public ValueTask<OperationResult<Item>> HandleAsync(GetItem r,TenantOperationContext c,CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        return store.ReadRelease is { } release ? WaitForRead(r, c, ct, release) : ValueTask.FromResult(store.Get(r,c));
+        if (Store.TrackRpcCalls) Interlocked.Increment(ref Store.GetCalls);
+        if (Store.ReadFailure is { } error) throw error;
+        return Store.ReadRelease is { } release ? WaitForRead(r, c, ct, release) : ValueTask.FromResult(Store.Get(r,c));
     }
     private async ValueTask<OperationResult<Item>> WaitForRead(GetItem request, TenantOperationContext context,
         CancellationToken token, TaskCompletionSource release)
     {
         context.DemandAccess(new(request.Tenant), "catalog", "catalog", "catalog.get");
-        if (Interlocked.Increment(ref store.ReadWaits) == 4) store.ReadsEntered?.TrySetResult();
-        await release.Task.WaitAsync(token);
+        if (Interlocked.Increment(ref Store.ReadWaits) == 4) Store.ReadsEntered?.TrySetResult();
+        Store.ReadEntered?.TrySetResult();
+        try { await release.Task.WaitAsync(token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            Store.ReadCanceled?.TrySetResult();
+            throw;
+        }
         token.ThrowIfCancellationRequested();
-        return store.Get(request, context);
+        return Store.Get(request, context);
     }
-    public ValueTask<OperationResult<ItemPage>> HandleAsync(ListItems r,TenantOperationContext c,CancellationToken ct) { ct.ThrowIfCancellationRequested(); return ValueTask.FromResult(store.List(r,c)); }
-    public ValueTask<OperationResult<Item>> HandleAsync(SetLabel r,TenantOperationContext c,CancellationToken ct) => store.Set(r,c,ct);
-    public void Dispose() => Interlocked.Increment(ref store.Disposals);
+    public ValueTask<OperationResult<ItemPage>> HandleAsync(ListItems r,TenantOperationContext c,CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (Store.TrackRpcCalls) Interlocked.Increment(ref Store.ListCalls);
+        return ValueTask.FromResult(Store.List(r,c));
+    }
+    public ValueTask<OperationResult<Item>> HandleAsync(SetLabel r,TenantOperationContext c,CancellationToken ct)
+    {
+        if (Store.TrackRpcCalls) Interlocked.Increment(ref Store.SetCalls);
+        return Store.Set(r,c,ct);
+    }
+    public void Dispose() => Interlocked.Increment(ref Store.Disposals);
+}
+
+internal sealed class CatalogCleanupProbe(CatalogStore store) : CatalogHandler(store), IAsyncDisposable
+{
+    public async ValueTask DisposeAsync()
+    {
+        Store.ReadCleanupEntered?.TrySetResult();
+        if (Store.ReadCleanupRelease is { } release) await release.Task;
+        Dispose();
+        if (Store.ReadDisposalFailure is { } error) throw error;
+    }
 }
 
 // Code generation registers stateless Core gateways lazily; every protected call

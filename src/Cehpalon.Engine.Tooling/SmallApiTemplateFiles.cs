@@ -26,7 +26,7 @@ internal static class SmallApiTemplateFiles
     private static readonly ModuleDescriptor[] SupportedModules =
     [
         new("host", ModuleRole.Support), new("api", ModuleRole.EntryPoint, ["host"]),
-        new("graphql", ModuleRole.EntryPoint, ["host"])
+        new("graphql", ModuleRole.EntryPoint, ["host"]), new("jsonrpc", ModuleRole.EntryPoint, ["host"])
     ];
     internal static IReadOnlyList<string> SupportedModuleIds { get; } =
         Array.AsReadOnly(SupportedModules.Select(module => module.Id).Order(StringComparer.Ordinal).ToArray());
@@ -64,7 +64,8 @@ internal static class SmallApiTemplateFiles
         var files = new SortedDictionary<string, byte[]>(StringComparer.Ordinal);
         var utf8 = new UTF8Encoding(false, true);
         void Add(string path, string value) => files.Add(path, utf8.GetBytes(value.Replace("\r\n", "\n") + "\n"));
-        foreach (var filename in new[] { "Program.cs", "SelfTest.cs", "FixtureHost.cs", "Catalog.cs", "ContractExport.cs" })
+        foreach (var filename in new[] { "Program.cs", "SelfTest.cs", "FixtureHost.cs", "Catalog.cs", "ContractExport.cs",
+            "CatalogJsonRpc.cs", "JsonRpcSelfTest.cs" })
         {
             using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("SmallApi." + filename + ".txt")
                 ?? throw new InvalidOperationException("Missing bundled Small API source.");
@@ -92,6 +93,7 @@ internal static class SmallApiTemplateFiles
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="Program.cs" /><Compile Include="SelfTest.cs" /><Compile Include="FixtureHost.cs" /><Compile Include="Catalog.cs" /><Compile Include="ContractExport.cs" />
+    <Compile Include="CatalogJsonRpc.cs" /><Compile Include="JsonRpcSelfTest.cs" />
     <Content Include="appsettings*.json" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="[11.0.0]" />
     <PackageReference Include="Microsoft.Bcl.Cryptography" Version="{{CryptographyVersion}}" />
@@ -123,17 +125,20 @@ after the checks; persistent serving still requires explicit caller-provided tru
 Assembly PortableConsumer.{{name}} and fixed namespace PortableConsumers.Generated
 avoid framework/Engine naming collisions.
 
-The CLI only writes these fourteen files; no build, download, installation or service
-is executed by generation. With the exact SDK pinned by global.json installed:
+The CLI writes sixteen files. Generation performs no build, download, installation
+or service startup. Use the exact SDK pinned by global.json for the commands below.
 
 ```text
 dotnet build Consumer.csproj -c Release
 dotnet run --project Consumer.csproj -c Release --no-build -- --self-test --output <new-report.json>
+dotnet run --project Consumer.csproj -c Release --no-build -- --self-test-jsonrpc --output <new-rpc-report.json>
 dotnet run --project Consumer.csproj -c Release --no-build -- --export-contracts --config appsettings.graphql.json --output <new-contract-directory>
 dotnet run --project Consumer.csproj -c Release --no-build -- --serve --config appsettings.json --certificate <user.pfx> --public-key <RS256-public.pem> --ready <new-ready.json>
 ```
 
-Only explicit --self-test creates ephemeral private JWT/TLS fixture keys. Its tests
+The protected catalog.get read on POST /jsonrpc is off by default. To enable it,
+enable the host and set Cehpalon.Modules.jsonrpc.Enabled to true.
+Self-test modes create ephemeral private JWT/TLS fixture keys. The default tests
 read the four emitted configurations beside the executable and exercise actual
 HTTPS requests, authentication, both cross-tenant denial directions, revocation,
 owner/default-policy rejection, typed generated dispatch, disabled endpoints/modules,
@@ -180,6 +185,15 @@ validation, tenant authority and business handlers. It is
 separate from the 503 or field-level operation.capacity_exceeded of the
 concurrency limits. Run --self-test-rate-limit --output <new-report.json> for
 the protected HTTPS check. No throughput or fairness claim.
+
+Set `Cehpalon.Modules.jsonrpc.Enabled` to `true` to opt in to the experimental
+authenticated `POST /jsonrpc` endpoint. Its only method is `catalog.get`, with named
+`tenant` and integer `id` parameters. The reply echoes the separate JSON-RPC envelope
+id. Notifications return HTTP 204 without a body. Requests use UTF-8 JSON up to 16 KiB.
+The existing subject rate limit applies when configured, and tenant authority is
+checked by the same protected gateway. The generated settings leave JSON-RPC off.
+Run `--self-test-jsonrpc --output <new-report.json>` to verify the fixture over loopback.
+The existing contract export describes the HTTP and GraphQL adapters.
 
 Type `stop` followed by Enter, or Ctrl+C, for awaited listener/handler cleanup and
 a stopped JSON report. Redirected stdin EOF alone keeps the host alive without

@@ -87,17 +87,22 @@ Global/feed policy bytes are copied; no package graph is invented by generation.
 The observed manifest hashes selected source inputs and states that it is not a
 git attestation or complete build/input inventory. No git subprocess is invoked.
 
-Small API writes exactly fourteen files: Consumer.csproj, Program.cs, SelfTest.cs,
+Small API writes sixteen files including Consumer.csproj, Program.cs, SelfTest.cs,
+CatalogJsonRpc.cs, JsonRpcSelfTest.cs,
 FixtureHost.cs, Catalog.cs, ContractExport.cs, four appsettings variants (API-only, API+GraphQL,
 GraphQL-only, all-off), global.json, NuGet.Config, engine-source.json and README.md.
-It observes32selected Engine inputs including Identity/Tenancy/HTTP/GraphQL and
-requires the existing exact JWT/GraphQL package-version policy. It embeds template
+It observes selected Engine inputs including Identity/Tenancy/HTTP/GraphQL and
+requires the existing exact JWT, cryptography and GraphQL package versions. It embeds template
 sources in the CLI assembly and does not read a Samples checkout at generation time.
 `validate --profile small-api` rejects unsupported selected Worker/provider modules
 before activation, in addition to Composition graph validation.
 The `config.capability` diagnostic lists active unsupported catalog IDs in
-`unsupported` and all supported catalog IDs (`api`, `graphql`, `host`) in
+`unsupported` and all supported catalog IDs (`api`, `graphql`, `host`, `jsonrpc`) in
 `supported`, both in ordinal order.
+
+To enable the protected `catalog.get` read, enable the host and set
+`Cehpalon.Modules.jsonrpc.Enabled` to true. The module defaults to off.
+Run `--self-test-jsonrpc --output <new-report>` for the loopback fixture.
 
 The generated Small API runtime has explicit `--self-test --output <new-report>`
 and defaults to this same finite fixture self-test when F5 supplies no arguments,

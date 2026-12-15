@@ -125,7 +125,7 @@ modified policy hash. Neither generated project is built by this check.
 Portable request/reply still publishes its exact nine files from that fixture.
 Small API exits 3 with empty stdout and one structured `path.io` diagnostic,
 leaving no destination or staging residue. Restoring the original catalog bytes
-lets Small API publish its exact fourteen files to the same destination. The
+lets Small API publish its exact sixteen files to the same destination. The
 check does not build either generated project or use package feeds.
 
 `scaffold-preserves-sdk-and-nuget-policy-bytes` changes only formatting in
@@ -137,10 +137,10 @@ fixture's policy bytes unchanged after each run. This checks preservation, not
 repeatability or invalid-policy rejection, without restoring or building either
 generated project or accessing package feeds.
 
-The Small API subset adds exact fourteen-file generation/determinism, pure validation
-of four profile configurations, unsupported capability rejection, all twenty-eight
+The Small API subset adds exact sixteen-file generation/determinism, pure validation
+of four profile configurations, unsupported capability rejection, all thirty-two
 before/after file-write fault positions, a publication collision, and an injected
-I/O failure at the publish move after all fourteen files are staged. That failure
+I/O failure at the publish move after all sixteen files are staged. That failure
 must return exit 3 with empty stdout and the fixed `path.io` line on stderr, leave
 no target or staging residue, and preserve a neighboring sentinel byte-for-byte.
 A normal retry to the same target must publish the staged file set and bytes.

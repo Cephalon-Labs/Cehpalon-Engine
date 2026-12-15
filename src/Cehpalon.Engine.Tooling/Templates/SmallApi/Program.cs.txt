@@ -35,13 +35,14 @@ internal static class Program
                     "--self-test-drain --output <new-report.json>",
                     "--self-test-live-metrics --output <new-report.json>",
                     "--self-test-rate-limit --output <new-report.json>",
+                    "--self-test-jsonrpc --output <new-report.json>",
                     "--export-contracts --config <json> --output <new-directory>",
                     "--serve --config <json> --certificate <user.pfx> --public-key <RS256-public.pem> --ready <new-ready.json> [--max-concurrent-operations <positive-int> [--max-concurrent-operations-per-tenant <positive-int>]] [--max-requests-per-minute-per-subject <positive-int>]" },
                     scope = "Experimental fixture-backed Small API. Type stop + Enter or Ctrl+C for owned shutdown." }, Json));
                 return 0;
             }
-            if (args.Length == 0 || args[0] is not ("--self-test" or "--self-test-capacity" or "--self-test-tenant-capacity" or "--self-test-drain" or "--self-test-live-metrics" or "--self-test-rate-limit" or "--serve" or "--export-contracts")) return Failure("usage.command", 2);
-            var required = args[0] switch { "--self-test" or "--self-test-capacity" or "--self-test-tenant-capacity" or "--self-test-drain" or "--self-test-live-metrics" or "--self-test-rate-limit" => new[] { "--output" }, "--export-contracts" => new[] { "--config", "--output" },
+            if (args.Length == 0 || args[0] is not ("--self-test" or "--self-test-capacity" or "--self-test-tenant-capacity" or "--self-test-drain" or "--self-test-live-metrics" or "--self-test-rate-limit" or "--self-test-jsonrpc" or "--serve" or "--export-contracts")) return Failure("usage.command", 2);
+            var required = args[0] switch { "--self-test" or "--self-test-capacity" or "--self-test-tenant-capacity" or "--self-test-drain" or "--self-test-live-metrics" or "--self-test-rate-limit" or "--self-test-jsonrpc" => new[] { "--output" }, "--export-contracts" => new[] { "--config", "--output" },
                 _ => new[] { "--config", "--certificate", "--public-key", "--ready" } };
             options = new Dictionary<string, string>(StringComparer.Ordinal);
             for (var i = 1; i < args.Length; i += 2)
@@ -56,6 +57,7 @@ internal static class Program
             if (args[0] == "--self-test-drain") return await SelfTest.RunDrain(options["--output"]);
             if (args[0] == "--self-test-live-metrics") return await SelfTest.RunLiveMetrics(options["--output"]);
             if (args[0] == "--self-test-rate-limit") return await SelfTest.RunRateLimit(options["--output"]);
+            if (args[0] == "--self-test-jsonrpc") return await JsonRpcSelfTest.Run(options["--output"]);
             if (args[0] == "--export-contracts") return await ContractExport.Run(options["--config"], options["--output"]);
         }
         catch (Exception)
