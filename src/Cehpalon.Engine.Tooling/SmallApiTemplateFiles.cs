@@ -9,6 +9,7 @@ namespace Cehpalon.Engine.Tooling;
 internal static class SmallApiTemplateFiles
 {
     internal const string Profile = "small-api";
+    private const string CryptographyVersion = "[10.0.16]";
     internal static readonly string[] SourcePaths =
     [
         "src/Cehpalon.Engine.Identity.Contracts/Cehpalon.Engine.Identity.Contracts.csproj",
@@ -54,6 +55,7 @@ internal static class SmallApiTemplateFiles
             return versions.Length == 1 && (string?)versions[0].Attribute("Version") == expected;
         }
         return Pinned("Microsoft.AspNetCore.Authentication.JwtBearer", "[11.0.0]")
+            && Pinned("Microsoft.Bcl.Cryptography", CryptographyVersion)
             && Pinned("HotChocolate.AspNetCore", "[16.7.1]");
     }
 
@@ -92,6 +94,7 @@ internal static class SmallApiTemplateFiles
     <Compile Include="Program.cs" /><Compile Include="SelfTest.cs" /><Compile Include="FixtureHost.cs" /><Compile Include="Catalog.cs" /><Compile Include="ContractExport.cs" />
     <Content Include="appsettings*.json" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="[11.0.0]" />
+    <PackageReference Include="Microsoft.Bcl.Cryptography" Version="{{CryptographyVersion}}" />
     <ProjectReference Include="{{Project("Cehpalon.Engine.Core")}}" />
     <ProjectReference Include="{{Project("Cehpalon.Engine.Composition")}}" />
     <ProjectReference Include="{{Project("Cehpalon.Engine.Identity.Contracts")}}" />
@@ -216,7 +219,7 @@ Modular / SingleProcess / RequestReply.
 engine-source.json records observed selected editable source bytes, not immutable
 Git/build attestation or a complete source inventory. Source paths and inherited
 SDK/MSBuild parent policy must be trusted. Revalidate actual source and package
-locks before reusing evidence. GraphQL/JWT versions are pinned to the observed Engine
+locks before reusing evidence. GraphQL, JWT and cryptography versions are pinned to the observed Engine
 package policy, not claimed latest. Compiler-only CodeGeneration/Roslyn must not
 appear in the runtime dependency graph. Full #20 tooling benchmark, arbitrary transport schema
 generation, packaging/global-tool, AOT/trimming and production gates remain open.

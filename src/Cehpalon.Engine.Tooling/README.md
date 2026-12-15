@@ -5,7 +5,11 @@ generates source-checkout consumers of unchanged Core, Composition and the typed
 operation-registration generator. The default portable-request-reply profile is
 an unprotected console example; small-api adds actual HTTPS/JWT HTTP and optional
 GraphQL through the existing guarded tenant boundary and explicit fixture authority.
-Current scaffolding requires exact stable SDK 11.0.100 with roll-forward and prerelease selection disabled; emitted JWT package references use 11.0.0.
+Current scaffolding requires stable SDK 11.0.100 with roll-forward and prerelease selection disabled.
+The Small API project manages its own package versions. It pins JwtBearer 11.0.0
+and Microsoft.Bcl.Cryptography 10.0.16 directly. The CLI checks the Engine package
+policy before writing the project. Regenerating a project does not update existing
+consumer directories or lockfiles.
 No real IdP/provider, Worker or new runtime semantics are generated. Full #20 and
 platform gates remain outstanding; #3 is not changed by this tool.
 
