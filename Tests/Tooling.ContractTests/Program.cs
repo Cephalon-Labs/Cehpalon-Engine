@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 using Cehpalon.Engine.Composition;
 using Cehpalon.Engine.Tooling;
 
@@ -1420,6 +1421,24 @@ Check("small-api-release-candidate-jwt-policy-rejected-before-output", () =>
     SameSnapshot(before, parent);
 });
 
+Check("small-api-rejects-outdated-cryptography-before-publication", () =>
+{
+    var source = CreateSourceFixture(Scope(), includeSmallApi: true);
+    var policy = Path.Combine(source, "Directory.Packages.props");
+    var document = XDocument.Load(policy, LoadOptions.PreserveWhitespace);
+    var pin = document.Descendants("PackageVersion").Single(x => (string?)x.Attribute("Include") == "Microsoft.Bcl.Cryptography");
+    Assert((string?)pin.Attribute("Version") == "[10.0.16]");
+    pin.SetAttributeValue("Version", "[10.0.2]");
+    File.WriteAllText(policy, document.ToString(SaveOptions.DisableFormatting), new UTF8Encoding(false));
+    var parent = Scope();
+    var target = Path.Combine(parent, "consumer");
+    var result = Run([.. NewArguments(target, root: source), "--profile", "small-api"]);
+    Assert(result.Code == 3 && result.Output.Length == 0);
+    using var error = JsonDocument.Parse(result.Error);
+    Assert(error.RootElement.GetProperty("code").GetString() == "source.packages", result.Error);
+    AssertNoPublish(parent, target);
+});
+
 Check("scaffold-validates-package-pins-for-selected-profile", () =>
 {
     var source = CreateSourceFixture(Scope(), includeSmallApi: true);
@@ -1538,6 +1557,7 @@ Check("small-api-exact-files-determinism-and-profile-specific-validation", () =>
     Assert(sdkPolicy.RootElement.GetProperty("sdk").GetProperty("allowPrerelease").ValueKind == JsonValueKind.False);
     var projectText = File.ReadAllText(Path.Combine(first, "Consumer.csproj"));
     Assert(projectText.Contains("Microsoft.AspNetCore.Authentication.JwtBearer\" Version=\"[11.0.0]\"", StringComparison.Ordinal));
+    Assert(projectText.Contains("""<PackageReference Include="Microsoft.Bcl.Cryptography" Version="[10.0.16]" />""", StringComparison.Ordinal));
     Assert(!projectText.Contains("-rc.", StringComparison.Ordinal), "A generated current project must not retain an RC package reference.");
     foreach (var name in new[] { "appsettings.json", "appsettings.graphql.json", "appsettings.graphql-only.json", "appsettings.off.json" })
     {
