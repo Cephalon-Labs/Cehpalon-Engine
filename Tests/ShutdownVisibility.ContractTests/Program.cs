@@ -165,6 +165,10 @@ await Control("control-skipping-the-drain-wait-after-graphql-abort-fails-stop-or
     HostStop.StopAwaitsGraphQLDispatchAfterAbortAsync(HostDrain.NotAwaited));
 await Check("host-stop-recipe-returns-only-after-an-admitted-worker-unit-is-visible", async () =>
     await HostStop.StopAwaitsAdmittedWorkerUnitAsync(HostDrain.Awaited));
+await Check("generic-host-drains-before-worker-stop-observes-completion", async () =>
+    await GenericHostStop.RunAsync(reverseRegistration: false));
+await Control("control-generic-host-reversed-registration-fails-worker-stop-order", "generic-host-worker-stop-order", () =>
+    GenericHostStop.RunAsync(reverseRegistration: true));
 await Check("host-shutdown-timeout-ends-the-recipe-wait-without-faulting-stop-and-the-unit-completes-once", async () =>
     await HostStop.ShutdownTimeoutEndsWaitAsync(TimeSpan.FromSeconds(1), HostDrain.Awaited));
 await Control("control-host-without-the-recipe-fails-stop-admission", "stop-closed", () =>
@@ -185,13 +189,13 @@ await Control("control-observer-failure-that-changes-results-fails-isolation", "
 
 var report = new
 {
-    scope = "Experimental ADR-0057 Lane S, cold HTTP and GraphQL, and host-stop recipe loopback fixtures; visibility only, no export, durability, timing budget or production proof",
+    scope = "Experimental ADR-0057 Lane S, cold HTTP and GraphQL, and host-stop recipe fixtures (loopback WebApplication and in-process Generic Host); visibility only, no export, durability, timing budget or production proof",
     notCovered = new[]
     {
         "Cold dispatch histogram publication is exercised over HTTP and single-field GraphQL documents only, not multi-field documents or other transports. The drain rows use a primed instrument.",
         "Callback-nested dispatches (completion suppressed, histogram point kept) are covered by Core contract checks, not here.",
         "The lifecycle recovery row dispatches in process; the transport recovery rows cover one loopback entry module serving HTTP or single-field GraphQL only (no Worker or other transport). Both read budget state by snapshot, not by gauges.",
-        "Host-stop drain covers the loopback WebApplication recipe only. The GraphQL post-web row uses a fixture bridge that ends its wait on request abort while retaining the admitted dispatch. The direct-dispatch row checks worker drain ordering.",
+        "Host-stop drain covers loopback WebApplication and an in-process Generic Host with a test-owned service and sequential stop. The GraphQL post-web row uses a fixture bridge that ends its wait on request abort while retaining the admitted dispatch. No production Worker, broker or concurrent Generic Host stop is covered.",
         "The Lane S drain rows still call DrainAsync directly."
     },
     passed = checks.Count - failed,
