@@ -7,6 +7,8 @@
     <Deterministic>true</Deterministic>
     <ContinuousIntegrationBuild>true</ContinuousIntegrationBuild>
     <UseAppHost>false</UseAppHost>
+    <!-- This harness qualifies an exact GA runtime, not later servicing patches. -->
+    <RollForward>Disable</RollForward>
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <NuGetAudit>true</NuGetAudit>
     <NuGetAuditMode>all</NuGetAuditMode>
