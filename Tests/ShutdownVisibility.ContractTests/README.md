@@ -100,6 +100,20 @@ recipe's `StopAsync`. Closing admission in `StoppingAsync` is what stops new
 work; the wait in `StopAsync` matters for admitted work the server does not
 track. Other host builders, or `ServicesStopConcurrently`, change the order.
 
+## Generic Host Worker stop
+
+A separate M0 row starts an actual test-owned hosted service through
+`Host.CreateApplicationBuilder` without a server, broker or provider. Its
+dispatch holds one admission while the drain recipe closes the shared budget.
+A new dispatch is rejected before handler entry. With sequential stop and
+the Worker registered before the drain recipe, the recipe waits first and
+Worker `StopAsync` observes exactly one successful completion and one dispatch
+point. Both were published while an admission was still active. Reversing the
+registrations is the negative control: the Worker stop hook runs before the
+drain wait and sees neither observation, failing `generic-host-worker-stop-order`.
+Both paths release and join their work. This test does not qualify a production
+Worker, broker acknowledgement, concurrent stop, or timing.
+
 ## Checks
 
 Each control names the marker its broken fixture must trip, and that marker
