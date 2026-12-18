@@ -14,4 +14,6 @@ It also runs [Tooling](Tooling.ContractTests/README.md) filesystem/configuration
 
 The [generated Small API verifier](https://github.com/Cephalon-Labs/Cehpalon-Engine-Samples/tree/main/tooling-small-api) separately invokes `new --profile small-api`, builds the actual HTTPS consumer and checks cross-tenant denial, disabled modules and caller-configured serving/cleanup. This fixture-backed profile does not certify a real IdP/provider or production hosting.
 
+The [offline transport contract export verifier](https://github.com/Cephalon-Labs/Cehpalon-Engine-Samples/tree/main/tooling-contracts) runs separately from the W1 verifier and hosted CI. Follow the Samples Engine lock and pinned .NET 11.0.100 SDK. Its export and runtime differential checks are bounded evidence, not full #20, W0 performance or provider qualification.
+
 W0 correctness, tenant/policy, zero-activation and failure/recovery contracts are indexed in [sample profiles](../docs/w0-profiles.md). Implement each supported provider/profile suite from its canonical protocol; fixture passes cannot substitute for real-provider E2E.
